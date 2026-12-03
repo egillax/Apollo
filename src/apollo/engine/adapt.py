@@ -1,0 +1,1677 @@
+"""Downstream frozen probing (EP & linear), zero-shot evaluation, and warm-started LLRD FT."""
+
+from __future__ import annotations
+
+import functools
+import json
+import math
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import polars as pl
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from numpy.typing import NDArray
+from torch.utils.data import DataLoader
+
+from apollo._kernels.binning import EthosTokenLayout
+from apollo._kernels.ipcw import (
+    apply_baseline_hazard_recalibration,
+    bce_logloss,
+    compute_exposures,
+    fit_baseline_hazard_recalibration,
+    make_interval_edges,
+    marginal_log_hazards,
+    pe_competing_risk_nll_numpy,
+)
+from apollo._kernels.visits import CehrGptTokenLayout
+from apollo.core.errors import DataError, SpecError, TrainingError
+from apollo.core.specs import AdaptSpec, SplitName
+from apollo.data.cohorts import TaskCohort
+from apollo.data.store import (
+    SurvivalTargetSpec,
+    TimelineStore,
+    VocabAligner,
+    is_death_code_str,
+)
+from apollo.engine.evaluate import (
+    evaluate_and_save_binary,
+    evaluate_and_save_competing_risk,
+    evaluate_and_save_competing_risk_probs,
+)
+from apollo.modeling.adapters.null_key_ep import DownstreamClassifier
+from apollo.modeling.io import (
+    checkpoint_weights_sha256,
+    load_adapter_state,
+    load_checkpoint,
+    save_adapter_state,
+    save_checkpoint,
+)
+from apollo.modeling.model import ApolloFoundationModel
+from apollo.modeling.objectives.causal_lm import CausalLMFoundationModel
+from apollo.modeling.objectives.delphi import DelphiFoundationModel
+from apollo.modeling.objectives.every_query import EveryQueryFoundationModel
+from apollo.modeling.objectives.motor import MotorFoundationModel
+from apollo.modeling.packing import PackedBatchSampler, collate_packed
+from apollo.modeling.registry import FoundationModel
+from apollo.modeling.survival import pe_competing_risk_loss_torch
+from apollo.modeling.views import DownstreamViewDataset, build_downstream_dataset
+
+
+def _all_params_cuda(groups: list[dict[str, Any]]) -> bool:
+    params = [p for g in groups for p in g["params"]]
+    return bool(params) and all(p.is_cuda for p in params)
+
+
+def _probs_to_logits(p: NDArray[np.float64], eps: float = 1e-7) -> NDArray[np.float64]:
+    pc = np.clip(np.asarray(p, dtype=np.float64), eps, 1.0 - eps)
+    return np.log(pc / (1.0 - pc))
+
+
+def apply_temperature_probs(p: NDArray[np.float64], temp: float) -> NDArray[np.float64]:
+    """Apply positive scalar temperature scaling ``sigmoid(logit(p) / temp)``."""
+    t = float(temp)
+    if abs(t - 1.0) < 1e-7:
+        return np.asarray(p, dtype=np.float64)
+    z = _probs_to_logits(p) / t
+    return 1.0 / (1.0 + np.exp(-np.clip(z, -35.0, 35.0)))
+
+
+def fit_temperature_binary(
+    y_tu: NDArray[np.int8] | NDArray[np.float64],
+    p_tu: NDArray[np.float64],
+    *,
+    t_min: float = 0.25,
+    t_max: float = 4.0,
+) -> tuple[float, float, NDArray[np.float64]]:
+    """Exact strictly-convex 1-DOF temperature scaling on tuning logits.
+
+    Returns ``(best_temp, cal_nll, p_tu_cal)`` with guaranteed ``cal_nll <= raw_nll``.
+    Falls back cleanly to ``temp=1.0`` on empty, non-finite, or single-class tuning splits.
+    """
+    yf = np.asarray(y_tu, dtype=np.float64)
+    pf = np.asarray(p_tu, dtype=np.float64)
+    if (
+        yf.size == 0
+        or not np.all(np.isfinite(yf))
+        or not np.all(np.isfinite(pf))
+        or float(np.min(yf)) == float(np.max(yf))
+    ):
+        return 1.0, bce_logloss(yf, pf), pf
+    z = _probs_to_logits(pf)
+    a_lo, a_hi = 1.0 / float(t_max), 1.0 / float(t_min)
+
+    def _nll(a_val: float) -> float:
+        az = np.clip(a_val * z, -35.0, 35.0)
+        return float(np.mean(np.logaddexp(0.0, az) - yf * az))
+
+    a = 1.0
+    cur_loss = _nll(a)
+    for _ in range(20):
+        az = np.clip(a * z, -35.0, 35.0)
+        sig = 1.0 / (1.0 + np.exp(-az))
+        grad = float(np.mean((sig - yf) * z))
+        hess = float(np.mean(sig * (1.0 - sig) * z * z))
+        if hess < 1e-12 or abs(grad) < 1e-9:
+            break
+        a_cand = float(np.clip(a - grad / hess, a_lo, a_hi))
+        if abs(a_cand - a) < 1e-9:
+            break
+        cand_loss = _nll(a_cand)
+        bt = 0
+        while cand_loss > cur_loss + 1e-12 and bt < 10:
+            a_cand = 0.5 * (a + a_cand)
+            cand_loss = _nll(a_cand)
+            bt += 1
+        if cand_loss <= cur_loss + 1e-12:
+            a, cur_loss = a_cand, cand_loss
+        else:
+            break
+
+    best_temp = 1.0 / a
+    p_cal = 1.0 / (1.0 + np.exp(-np.clip(a * z, -35.0, 35.0)))
+    return float(best_temp), float(cur_loss), p_cal
+
+
+def _count_opt_steps_per_epoch(batches: list[list[int]], min_batch_patients: int) -> int:
+    if not batches:
+        return 1
+    if min_batch_patients <= 0:
+        return len(batches)
+    n_steps = 0
+    acc = 0
+    for mb in batches:
+        acc += len(mb)
+        if acc >= min_batch_patients:
+            n_steps += 1
+            acc = 0
+    if acc > 0:
+        n_steps += 1
+    return max(1, n_steps)
+
+
+def _split_decay_groups(
+    modules: list[nn.Module], *, lr: float, weight_decay: float
+) -> list[dict[str, Any]]:
+    dec, nodec = [], []
+    seen: set[int] = set()
+    for mod in modules:
+        for name, p in mod.named_parameters():
+            if not p.requires_grad or id(p) in seen:
+                continue
+            seen.add(id(p))
+            is_emb = "code_emb" in name or "tail_emb" in name
+            is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
+            is_query = "queries" in name
+            if p.ndim >= 2 and not is_emb and not is_bias and not is_query and weight_decay > 0.0:
+                dec.append(p)
+            else:
+                nodec.append(p)
+    groups: list[dict[str, Any]] = []
+    if dec:
+        groups.append({"params": dec, "lr": lr, "weight_decay": weight_decay})
+    if nodec:
+        groups.append({"params": nodec, "lr": lr, "weight_decay": 0.0})
+    return groups
+
+
+def build_llrd_optimizer(
+    clf: DownstreamClassifier,
+    *,
+    lr_backbone: float,
+    lr_head: float,
+    llrd: float,
+    weight_decay: float,
+    lr_attn: float | None = None,
+    lr_plr: float | None = None,
+    backbone_weight_decay: float | None = None,
+) -> torch.optim.AdamW:
+    """Build AdamW optimizer with layer-wise learning rate decay (LLRD) and bias/norm exclusion."""
+    bb_wd = float(weight_decay if backbone_weight_decay is None else backbone_weight_decay)
+    a_lr = float(lr_head if lr_attn is None else lr_attn)
+    groups: list[dict[str, Any]] = []
+    seen: set[int] = set()
+
+    def add_mod(mod: nn.Module | None, lr: float, wd: float = weight_decay) -> None:
+        if mod is None:
+            return
+        dec, nodec = [], []
+        for name, p in mod.named_parameters():
+            if not p.requires_grad or id(p) in seen:
+                continue
+            seen.add(id(p))
+            is_emb = "code_emb" in name or "tail_emb" in name
+            is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
+            is_query = "queries" in name
+            is_scale = "x0_res_scale" in name or "x0_in_scale" in name
+            if (
+                p.ndim >= 2
+                and not is_emb
+                and not is_bias
+                and not is_query
+                and not is_scale
+                and wd > 0.0
+            ):
+                dec.append(p)
+            else:
+                nodec.append(p)
+        if dec:
+            groups.append({"params": dec, "lr": lr, "weight_decay": wd})
+        if nodec:
+            groups.append({"params": nodec, "lr": lr, "weight_decay": 0.0})
+
+    if clf.v3_pool is not None:
+        add_mod(clf.v3_pool, a_lr, wd=weight_decay)
+        add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
+        add_mod(clf.v3_ctx_norm, a_lr, wd=0.0)
+        add_mod(clf.v3_hlast_norm, a_lr, wd=0.0)
+        add_mod(clf.v3_q_norm, a_lr, wd=0.0)
+        add_mod(clf.v3_hlast_proj, lr_head, wd=weight_decay)
+        add_mod(clf.v3_head, lr_head, wd=weight_decay)
+    else:
+        add_mod(clf.ep_pool, a_lr, wd=weight_decay)
+        add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
+        add_mod(clf.ep_norm, a_lr, wd=0.0)
+        add_mod(clf.ep_head, lr_head, wd=weight_decay)
+
+    layers = clf.model.backbone.layers
+    n_layers = len(layers)
+    add_mod(clf.model.backbone.final_norm, lr_backbone, wd=0.0)
+    for i in range(n_layers - 1, -1, -1):
+        add_mod(layers[i], lr_backbone * (llrd ** (n_layers - 1 - i)), wd=bb_wd)
+    lr_bottom = lr_backbone * (llrd**n_layers)
+    add_mod(clf.model.backbone.v0_norm, lr_bottom, wd=0.0)
+    add_mod(clf.model.backbone.v0_proj, lr_bottom, wd=bb_wd)
+    add_mod(getattr(clf.model.backbone, "x0_mix_norm", None), lr_bottom, wd=0.0)
+    for x0_attr in ("x0_res_scale", "x0_in_scale"):
+        x0_p = getattr(clf.model.backbone, x0_attr, None)
+        if isinstance(x0_p, nn.Parameter) and x0_p.requires_grad and id(x0_p) not in seen:
+            seen.add(id(x0_p))
+            groups.append({"params": [x0_p], "lr": lr_bottom, "weight_decay": 0.0})
+    add_mod(getattr(clf.model, "time_plr", None), lr_bottom, wd=bb_wd)
+    if lr_plr is not None and float(lr_plr) > 0.0:
+        plr_mod = getattr(clf.model.input_emb, "plr", None)
+        if isinstance(plr_mod, nn.Module):
+            add_mod(plr_mod, float(lr_plr), wd=bb_wd)
+        ab = getattr(clf.model.input_emb, "alpha_beta", None)
+        if isinstance(ab, nn.Parameter) and ab.requires_grad and id(ab) not in seen:
+            seen.add(id(ab))
+            groups.append({"params": [ab], "lr": float(lr_plr), "weight_decay": 0.0})
+    add_mod(clf.model.input_emb, lr_bottom, wd=bb_wd)
+    return torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8, fused=_all_params_cuda(groups))
+
+
+# Backward-compatible private alias
+_build_llrd_optimizer = build_llrd_optimizer
+
+
+@torch.no_grad()
+def predict_all(
+    clf: DownstreamClassifier,
+    ds: DownstreamViewDataset,
+    *,
+    pack_tokens: int,
+    device: torch.device,
+    num_workers: int,
+) -> NDArray[np.float64]:
+    """Run deterministic zero-drop packed inference over an entire downstream dataset."""
+    clf.eval()
+    n = len(ds)
+    out = (
+        np.zeros(n, dtype=np.float64)
+        if clf.task_type == "binary"
+        else np.zeros((n, 2, clf.n_surv_bins), dtype=np.float64)
+    )
+    if n == 0:
+        return out
+    seen = np.zeros(n, dtype=bool)
+    sampler = PackedBatchSampler(ds.exact_lens, pack_tokens=pack_tokens, shuffle=False)
+    collate = functools.partial(collate_packed, fixed_total_len=pack_tokens, strict_no_drop=True)
+    loader = DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        collate_fn=collate,
+    )
+    for batch in loader:
+        bg = batch.to(device)
+        logits = clf.forward_logits(bg, frozen_backbone=True)
+        rn = batch.row_indices.numpy()
+        if clf.task_type == "binary":
+            out[rn] = torch.sigmoid(logits).cpu().numpy().astype(np.float64)
+        else:
+            out[rn] = logits.float().cpu().numpy().astype(np.float64)
+        seen[rn] = True
+    if not bool(seen.all()):
+        raise DataError(f"Missing {int((~seen).sum())} rows during packed downstream inference")
+    return out
+
+
+_predict_all = predict_all
+
+
+_LAB_TAIL_ALIASES: dict[str, int] = {
+    "crit_low": 1,
+    "very_low": 1,
+    "tail1": 1,
+    "low": 2,
+    "tail2": 2,
+    "high": 3,
+    "tail3": 3,
+    "crit_high": 4,
+    "very_high": 4,
+    "tail4": 4,
+}
+
+
+def _vocab_lookup_maps(
+    vocab_df: pl.DataFrame | None,
+) -> tuple[dict[str, list[int]], dict[int, list[int]]]:
+    """Build ``canonical_str -> [code_ids]`` and ``omop_concept_id -> [code_ids]`` maps."""
+    key_map: dict[str, list[int]] = {}
+    omop_map: dict[int, list[int]] = {}
+    if vocab_df is None or vocab_df.height == 0:
+        return key_map, omop_map
+    id_col = next((c for c in ("code_id", "id") if c in vocab_df.columns), None)
+    if id_col is None:
+        return key_map, omop_map
+    str_cols = [c for c in ("canonical_key", "code_str", "code") if c in vocab_df.columns]
+    has_omop = "omop_concept_id" in vocab_df.columns
+    ids = vocab_df[id_col].to_list()
+    str_lists = {c: vocab_df[c].to_list() for c in str_cols}
+    omop_vals = vocab_df["omop_concept_id"].to_list() if has_omop else [None] * len(ids)
+
+    # Prefer non-":VAL:" rows for bare OMOP concept IDs; keep ":VAL:" fallback if only those exist
+    omop_nonval: dict[int, list[int]] = {}
+    omop_val: dict[int, list[int]] = {}
+    for idx, cid_raw in enumerate(ids):
+        if cid_raw is None:
+            continue
+        cid = int(cid_raw)
+        if cid < 3:
+            continue
+        is_val_tok = False
+        for c in str_cols:
+            sv = str_lists[c][idx]
+            if sv is not None:
+                s = str(sv)
+                if ":VAL:" in s:
+                    is_val_tok = True
+                key_map.setdefault(s, [])
+                if cid not in key_map[s]:
+                    key_map[s].append(cid)
+        ov = omop_vals[idx]
+        if ov is not None and int(ov) > 0:
+            oc = int(ov)
+            bucket = omop_val if is_val_tok else omop_nonval
+            bucket.setdefault(oc, [])
+            if cid not in bucket[oc]:
+                bucket[oc].append(cid)
+    for oc, cids in omop_val.items():
+        omop_map[oc] = list(cids)
+    for oc, cids in omop_nonval.items():
+        omop_map[oc] = list(cids)
+    return key_map, omop_map
+
+
+def _resolve_zeroshot_targets(
+    raw_targets: Sequence[int | str],
+    *,
+    vocab_size: int,
+    site_vocab: pl.DataFrame | None,
+    ckpt_vocab: pl.DataFrame | None,
+    code_remap: NDArray[np.int32] | None,
+    death_ids: Sequence[int],
+) -> list[tuple[int, int]]:
+    """Resolve user zero-shot target specs into deduplicated ``(ckpt_code_id, tail_id)`` pairs.
+
+    Supports internal integer vocab IDs, ``"id:<int>"``, ``"omop:<concept_id>"``, bare OMOP
+    concept IDs (with fallback to internal ID when no OMOP concept matches), canonical code
+    strings, and lab-tail suffixes (``:crit_low``, ``:very_low``, ``:low``, ``:high``,
+    ``:crit_high``, ``:very_high``, ``:tail1``..``:tail4``). Fails closed with ``SpecError``
+    when any explicit target cannot be resolved or when omitted targets have no ``death_ids``.
+    """
+    if not raw_targets:
+        d_valid = sorted({int(c) for c in death_ids if 3 <= int(c) < vocab_size})
+        if not d_valid:
+            raise SpecError(
+                "Zero-shot mode with empty zeroshot_target_codes defaults strictly to mortality, "
+                "but no death concepts exist in the store vocabulary; pass explicit "
+                "zeroshot_target_codes"
+            )
+        return [(c, 0) for c in d_valid]
+
+    site_keys, site_omop = _vocab_lookup_maps(site_vocab)
+    ckpt_keys, ckpt_omop = _vocab_lookup_maps(ckpt_vocab)
+
+    def _remap_site_ids(site_cids: Sequence[int]) -> list[int]:
+        out: list[int] = []
+        for sc in site_cids:
+            sci = int(sc)
+            if code_remap is not None:
+                if 0 <= sci < code_remap.size:
+                    mapped = int(code_remap[sci])
+                    if 3 <= mapped < vocab_size and mapped not in out:
+                        out.append(mapped)
+            elif 3 <= sci < vocab_size and sci not in out:
+                out.append(sci)
+        return out
+
+    has_omop_vocab = bool(ckpt_omop) or bool(site_omop)
+    resolved: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for raw in raw_targets:
+        if isinstance(raw, bool):
+            raise SpecError(f"Invalid boolean zero-shot target specifier: {raw!r}")
+        if isinstance(raw, int):
+            mapped_ids = _remap_site_ids([raw])
+            if not mapped_ids:
+                raise SpecError(
+                    f"Zero-shot target code {raw} mapped to 0 valid concepts in checkpoint "
+                    f"vocabulary (base_vocab_size={vocab_size})"
+                )
+            for cid in mapped_ids:
+                if (cid, 0) not in seen:
+                    seen.add((cid, 0))
+                    resolved.append((cid, 0))
+            continue
+
+        s = str(raw).strip()
+        if not s:
+            continue
+        tail_id = 0
+        # Only strip a lab-tail suffix when the full raw string is not itself a verbatim vocab key
+        if s not in ckpt_keys and s not in site_keys and ":" in s:
+            base_part, maybe_tail = s.rsplit(":", 1)
+            t_alias = _LAB_TAIL_ALIASES.get(maybe_tail.strip().lower())
+            if t_alias is not None:
+                tail_id = t_alias
+                s = base_part.strip()
+
+        matched: list[int] = []
+        low = s.lower()
+        if low.startswith("id:"):
+            try:
+                idx_val = int(s[3:].strip())
+            except ValueError as exc:
+                raise SpecError(f"Invalid internal code ID target {raw!r}") from exc
+            matched = _remap_site_ids([idx_val])
+        elif low.startswith("omop:"):
+            try:
+                omop_id = int(s[5:].strip())
+            except ValueError as exc:
+                raise SpecError(f"Invalid OMOP concept ID target {raw!r}") from exc
+            # Resolve against checkpoint vocab first so external :VAL: rows never shadow checkpoint
+            # concepts and all checkpoint domain synonyms are retained.
+            if omop_id in ckpt_omop:
+                matched = [c for c in ckpt_omop[omop_id] if 3 <= c < vocab_size]
+            if not matched and omop_id in site_omop:
+                matched = _remap_site_ids(site_omop[omop_id])
+        else:
+            if s in ckpt_keys:
+                matched = [c for c in ckpt_keys[s] if 3 <= c < vocab_size]
+            if not matched and s in site_keys:
+                matched = _remap_site_ids(site_keys[s])
+            if not matched and s.isdigit():
+                num_val = int(s)
+                if num_val in ckpt_omop:
+                    matched = [c for c in ckpt_omop[num_val] if 3 <= c < vocab_size]
+                if not matched and num_val in site_omop:
+                    matched = _remap_site_ids(site_omop[num_val])
+                # Never fall back from an unmatched OMOP concept ID to an unrelated internal vocab
+                # row on OMOP stores; pass 'id:<idx>' explicitly for internal vocab indices.
+                if not matched and not has_omop_vocab:
+                    matched = _remap_site_ids([num_val])
+
+        if not matched:
+            hint = (
+                " (pass 'id:<code_id>' to address an internal vocabulary row directly)"
+                if (s.isdigit() and has_omop_vocab)
+                else ""
+            )
+            raise SpecError(
+                f"Zero-shot target {raw!r} mapped to 0 valid concepts in checkpoint vocabulary "
+                f"(base_vocab_size={vocab_size}){hint}"
+            )
+        for cid in matched:
+            pair = (cid, tail_id)
+            if pair not in seen:
+                seen.add(pair)
+                resolved.append(pair)
+
+    if not resolved:
+        raise SpecError("Zero-shot target codes resolved to 0 valid checkpoint concepts")
+    return resolved
+
+
+def _resolve_survival_slots(
+    targets: Sequence[tuple[int, int]],
+    *,
+    model: ApolloFoundationModel | MotorFoundationModel,
+    surv_spec: SurvivalTargetSpec | None,
+) -> tuple[list[int], list[tuple[int, int]]]:
+    """Map ``(ckpt_code_id, tail_id)`` pairs to survival head slots; also return unmatched pairs."""
+    slot_lookup: dict[tuple[int, int], int] = {}
+    if surv_spec is not None:
+        for idx, (c_raw, t_raw) in enumerate(
+            zip(surv_spec.target_code_ids.tolist(), surv_spec.target_tail_ids.tolist(), strict=True)
+        ):
+            slot_lookup[(int(c_raw), int(t_raw))] = idx
+    elif model.surv_head is not None and hasattr(model.surv_head, "target_code_ids"):
+        t_cids = model.surv_head.target_code_ids.detach().cpu().tolist()
+        t_tails = (
+            model.surv_head.target_tail_ids.detach().cpu().tolist()
+            if hasattr(model.surv_head, "target_tail_ids")
+            else [0] * len(t_cids)
+        )
+        for idx, (c_raw, t_raw) in enumerate(zip(t_cids, t_tails, strict=True)):
+            slot_lookup[(int(c_raw), int(t_raw))] = idx
+
+    matched: list[int] = []
+    unmatched: list[tuple[int, int]] = []
+    for pair in targets:
+        slot = slot_lookup.get((int(pair[0]), int(pair[1])))
+        if slot is not None:
+            if slot not in matched:
+                matched.append(slot)
+        else:
+            unmatched.append((int(pair[0]), int(pair[1])))
+    return matched, unmatched
+
+
+def _build_allowed_vocab_mask(
+    model: FoundationModel, ckpt_vocab: pl.DataFrame | None
+) -> NDArray[np.bool_] | None:
+    """Return boolean mask of train-seen clinical + structural tokens for rollout normalization."""
+    if ckpt_vocab is None or ckpt_vocab.height == 0:
+        return None
+    if "code_id" not in ckpt_vocab.columns or "train_count" not in ckpt_vocab.columns:
+        return None
+    v_sz = int(model.spec.vocab_size)
+    base_v = int(model.spec.base_vocab_size or v_sz)
+    mask = np.zeros(v_sz, dtype=bool)
+    # Keep structural tokens (DT_*, Q1..Q10, [VS]/[VE]/[ATT]) active for discrete CausalLM recipes
+    if base_v < v_sz:
+        mask[base_v:v_sz] = True
+    # Small positive counts (<5) are scrubbed to null in shareable vocab.parquet; only 0 is unseen
+    seen_df = ckpt_vocab.filter(pl.col("train_count").is_null() | (pl.col("train_count") > 0))
+    for cid_raw in seen_df["code_id"].to_list():
+        if cid_raw is not None:
+            ci = int(cid_raw)
+            if 3 <= ci < v_sz:
+                mask[ci] = True
+    if not bool(mask[3:].any()):
+        return None
+    return mask
+
+
+@torch.no_grad()
+def _predict_zeroshot_probs(
+    model: FoundationModel,
+    ds: DownstreamViewDataset,
+    *,
+    surv_spec: SurvivalTargetSpec | None,
+    targets: Sequence[tuple[int, int]],
+    zeroshot_method: Literal["auto", "survival", "rollout_rb", "rollout_mc"],
+    horizon_days: float,
+    n_rollouts: int,
+    max_new_tokens: int,
+    pack_tokens: int,
+    device: torch.device,
+    num_workers: int,
+    death_ids: list[int],
+    target_is_death: bool,
+    competing_death: bool,
+    has_num_stats: NDArray[np.bool_] | None = None,
+    allowed_vocab_mask: NDArray[np.bool_] | None = None,
+) -> tuple[NDArray[np.float64], dict[str, Any]]:
+    """Dispatch native zero-shot probability prediction (fail-closed, pred_gap-aware)."""
+    model.eval()
+    n = len(ds)
+    probs = np.zeros(n, dtype=np.float64)
+    if not targets:
+        raise SpecError("Zero-shot prediction requires at least one resolved target")
+    code_targets = sorted({int(c) for c, t in targets if int(t) == 0})
+    lab_tail_targets = sorted({(int(c), int(t)) for c, t in targets if int(t) in (1, 2, 3, 4)})
+    all_target_codes = sorted({int(c) for c, _ in targets})
+    meta: dict[str, Any] = {
+        "resolved_targets": [{"code_id": int(c), "tail_id": int(t)} for c, t in targets],
+    }
+
+    # Resolve effective method per recipe and fail closed on invalid combinations
+    if isinstance(model, CausalLMFoundationModel):
+        if zeroshot_method == "survival":
+            raise SpecError(
+                f"zeroshot_method='survival' is unsupported for CausalLM recipe "
+                f"{model.spec.recipe_name!r}; use 'auto', 'rollout_rb', or 'rollout_mc'"
+            )
+        if lab_tail_targets:
+            raise SpecError(
+                f"Lab-tail targets {lab_tail_targets} are unsupported for discrete-token "
+                f"CausalLM recipe {model.spec.recipe_name!r}"
+            )
+        roll_method: Literal["rao_blackwell", "mc"] = (
+            "mc" if zeroshot_method == "rollout_mc" else "rao_blackwell"
+        )
+        meta["zeroshot_method_used"] = "rollout_mc" if roll_method == "mc" else "rollout_rb"
+        if n == 0:
+            meta["rollout_coverage_mean"] = 1.0
+            return probs, meta
+        base_v = model.spec.base_vocab_size or model.spec.vocab_size
+        tok_to_dt = None
+        gap_tok_ids: list[int] | None = None
+        ve_tok_id: int | None = None
+        stop_ids_set: set[int] = set(death_ids) if (not target_is_death and death_ids) else set()
+        if model.spec.recipe_name == "cehr_gpt":
+            c_lay = CehrGptTokenLayout(
+                base_vocab_size=base_v, granularity=model.spec.cehrgpt_att_granularity
+            )
+            tok_to_dt = lambda tid: c_lay.token_id_to_days(tid) * 1440.0  # noqa: E731
+            gap_tok_ids = list(range(c_lay.att_base, c_lay.total_vocab_size))
+            ve_tok_id = c_lay.ve_id
+            stop_ids_set.add(c_lay.end_id)
+        elif model.spec.recipe_name == "ethos":
+            e_lay = EthosTokenLayout(base_vocab_size=base_v)
+            tok_to_dt = e_lay.token_id_to_dt_min
+            gap_tok_ids = list(range(e_lay.dt_base, e_lay.sex_base))
+        stop_ids = sorted(stop_ids_set) if stop_ids_set else None
+        items = [ds[i] for i in range(n)]
+        p_arr, cov_arr = model.predict_rollout_risk_batch(
+            items,
+            target_codes=code_targets,
+            horizon_min=float(horizon_days) * 1440.0,
+            n_rollouts=max(1, int(n_rollouts)),
+            max_new_tokens=max(1, int(max_new_tokens)),
+            method=roll_method,
+            token_to_dt_min=tok_to_dt,
+            gap_token_ids=gap_tok_ids,
+            visit_end_token_id=ve_tok_id,
+            stop_token_ids=stop_ids,
+            allowed_vocab_mask=allowed_vocab_mask,
+            pack_tokens=pack_tokens,
+        )
+        meta["rollout_coverage_mean"] = float(cov_arr.mean())
+        return p_arr, meta
+
+    if isinstance(model, ApolloFoundationModel) and zeroshot_method in ("rollout_rb", "rollout_mc"):
+        roll_method = "mc" if zeroshot_method == "rollout_mc" else "rao_blackwell"
+        meta["zeroshot_method_used"] = zeroshot_method
+        if lab_tail_targets and has_num_stats is not None:
+            bad_labs = [
+                (c, t)
+                for c, t in lab_tail_targets
+                if not (0 <= c < len(has_num_stats) and bool(has_num_stats[c]))
+            ]
+            if bad_labs:
+                raise SpecError(
+                    f"Lab-tail rollout targets {bad_labs} refer to non-numeric concepts with no "
+                    f"numeric value statistics"
+                )
+        if n == 0:
+            meta["rollout_coverage_mean"] = 1.0
+            return probs, meta
+        # Always absorb non-target terminal death on generative rollouts (binary & competing_risk)
+        stop_ids = death_ids if (not target_is_death and death_ids) else None
+        items = [ds[i] for i in range(n)]
+        crit_z = float(surv_spec.crit_z_thresh) if surv_spec is not None else 2.5
+        low_q = float(surv_spec.low_q_thresh) if surv_spec is not None else 0.10
+        high_q = float(surv_spec.high_q_thresh) if surv_spec is not None else 0.90
+        p_arr, cov_arr = model.predict_rollout_risk_batch(
+            items,
+            target_codes=code_targets,
+            target_lab_tails=lab_tail_targets,
+            horizon_min=float(horizon_days) * 1440.0,
+            n_rollouts=max(1, int(n_rollouts)),
+            max_new_events=max(1, int(max_new_tokens)),
+            method=roll_method,
+            has_num_stats=has_num_stats,
+            death_ids=stop_ids,
+            allowed_vocab_mask=allowed_vocab_mask,
+            pack_tokens=pack_tokens,
+            crit_z_thresh=crit_z,
+            low_q_thresh=low_q,
+            high_q_thresh=high_q,
+        )
+        meta["rollout_coverage_mean"] = float(cov_arr.mean())
+        return p_arr, meta
+
+    if zeroshot_method in ("rollout_rb", "rollout_mc"):
+        raise SpecError(
+            f"zeroshot_method={zeroshot_method!r} requires a generative model "
+            f"(UnifiedV2/UnifiedV3 or CausalLM), got {model.spec.recipe_name!r}"
+        )
+
+    # Pre-validate analytical survival / query / Delphi targets strictly before running batches
+    surv_slots: list[int] = []
+    if isinstance(model, (ApolloFoundationModel, MotorFoundationModel)):
+        if model.surv_head is None:
+            raise SpecError(
+                f"Analytical survival zero-shot for {model.spec.recipe_name!r} requires a "
+                f"survival head"
+            )
+        surv_slots, unmatched = _resolve_survival_slots(targets, model=model, surv_spec=surv_spec)
+        if not surv_slots or unmatched:
+            hint = (
+                " (or pass --zeroshot-method rollout_rb to score out-of-set codes via "
+                "Rao-Blackwellized rollouts)"
+                if isinstance(model, ApolloFoundationModel)
+                else ""
+            )
+            if not surv_slots:
+                raise SpecError(
+                    f"Zero-shot targets {list(targets)} matched 0 survival slots in "
+                    f"{model.spec.recipe_name!r} checkpoint surv_spec{hint}"
+                )
+            raise SpecError(
+                f"Zero-shot composite targets {unmatched} are missing from "
+                f"{model.spec.recipe_name!r} checkpoint surv_spec (refusing to silently drop "
+                f"unmatched outcome components){hint}"
+            )
+        meta["matched_survival_slots"] = list(surv_slots)
+        meta["zeroshot_method_used"] = "survival"
+    elif isinstance(model, EveryQueryFoundationModel):
+        if lab_tail_targets:
+            raise SpecError(
+                f"Lab-tail targets {lab_tail_targets} are unsupported for EveryQuery zero-shot"
+            )
+        if zeroshot_method == "survival":
+            raise SpecError("zeroshot_method='survival' is unsupported for EveryQuery")
+        meta["zeroshot_method_used"] = "every_query"
+    elif isinstance(model, DelphiFoundationModel):
+        if lab_tail_targets:
+            raise SpecError(
+                f"Lab-tail targets {lab_tail_targets} are unsupported for Delphi zero-shot"
+            )
+        if zeroshot_method == "survival":
+            raise SpecError("zeroshot_method='survival' is unsupported for Delphi")
+        valid_c = [c for c in all_target_codes if 3 <= c < model.spec.vocab_size]
+        if not valid_c:
+            raise SpecError(
+                f"Delphi zero-shot targets {all_target_codes} matched 0 valid concepts "
+                f"(vocab_size={model.spec.vocab_size})"
+            )
+        meta["zeroshot_method_used"] = "delphi"
+
+    if n == 0:
+        return probs, meta
+
+    sampler = PackedBatchSampler(ds.exact_lens, pack_tokens=pack_tokens, shuffle=False)
+    collate = functools.partial(collate_packed, fixed_total_len=pack_tokens, strict_no_drop=True)
+    loader = DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        collate_fn=collate,
+    )
+
+    for batch in loader:
+        bg = batch.to(device)
+        rn = batch.row_indices.numpy()
+        if isinstance(model, (ApolloFoundationModel, MotorFoundationModel)):
+            p_vec = model.predict_zeroshot_risk(
+                bg,
+                horizon_days=horizon_days,
+                competing_death=competing_death,
+                target_slots=surv_slots,
+                use_pred_gap=True,
+            )  # [B]
+            probs[rn] = p_vec.cpu().numpy().astype(np.float64)
+        elif isinstance(model, EveryQueryFoundationModel):
+            p_occ, _ = model.predict_query_risk(
+                bg, target_codes=code_targets, horizon_days=horizon_days
+            )
+            p_vec = 1.0 - torch.prod(1.0 - p_occ.clamp(0.0, 1.0), dim=-1)
+            probs[rn] = p_vec.cpu().numpy().astype(np.float64)
+        elif isinstance(model, DelphiFoundationModel):
+            p_vec = model.predict_zeroshot_risk(
+                bg,
+                horizon_days=horizon_days,
+                competing=(competing_death and bool(death_ids)),
+                death_ids=death_ids if (competing_death and death_ids) else None,
+                target_codes=code_targets,
+            )
+            probs[rn] = p_vec.cpu().numpy().astype(np.float64)
+    return probs, meta
+
+
+def run_adapt(
+    ckpt_dir: Path | str,
+    stores: dict[SplitName, TimelineStore],
+    cohort: TaskCohort,
+    spec: AdaptSpec,
+    out_dir: Path | str,
+    *,
+    reference_preds: dict[str, Path] | None = None,
+) -> dict[str, Any]:
+    """Run zero-shot, frozen probe (EP or linear), and/or warm-started full FP32 LLRD FT."""
+    for req_sp in ("train", "tuning", "held_out"):
+        if req_sp not in stores:
+            raise DataError(f"run_adapt requires {req_sp!r} split in stores")
+        if req_sp not in cohort.splits:
+            raise DataError(f"run_adapt requires {req_sp!r} split in cohort")
+
+    torch.set_float32_matmul_precision("high")
+    torch.manual_seed(spec.seed)
+    np.random.seed(spec.seed)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    od = Path(out_dir)
+    od.mkdir(parents=True, exist_ok=True)
+
+    model, surv_spec, ckpt_vocab = load_checkpoint(
+        ckpt_dir,
+        compile_flex=spec.compile_flex,
+        dropout=spec.ft_backbone_dropout if spec.ft_backbone_dropout > 0.0 else None,
+        device=dev,
+    )
+    prov_fp = Path(ckpt_dir) / "provenance.json"
+    ckpt_sha: str | None = None
+    if prov_fp.exists():
+        try:
+            p_doc = json.loads(prov_fp.read_text())
+            if isinstance(p_doc, dict) and isinstance(p_doc.get("weights_sha256"), str):
+                ckpt_sha = str(p_doc["weights_sha256"])
+        except (OSError, json.JSONDecodeError):
+            ckpt_sha = None
+    if ckpt_sha is None:
+        ckpt_sha = checkpoint_weights_sha256(ckpt_dir)
+
+    # Automatic cross-site vocabulary alignment when site store vocab differs from checkpoint
+    code_remap: NDArray[np.int32] | None = None
+    tr_vocab = stores["train"].vocab_df
+    if ckpt_vocab is not None and tr_vocab is not None:
+        if ckpt_vocab.height != tr_vocab.height or (
+            "canonical_key" in ckpt_vocab.columns
+            and "canonical_key" in tr_vocab.columns
+            and ckpt_vocab["canonical_key"].to_list() != tr_vocab["canonical_key"].to_list()
+        ):
+            code_remap = VocabAligner.align(tr_vocab, ckpt_vocab).site_to_ckpt
+
+    max_len = min(spec.max_seq_len, model.spec.max_position_embeddings)
+    min_pack = ((max_len + 256 + 127) // 128) * 128
+    pack_tokens = max(spec.pack_tokens, min_pack)
+    if spec.eval_pack_tokens > 0:
+        eval_pack = max(pack_tokens, ((spec.eval_pack_tokens + 127) // 128) * 128)
+    elif (
+        spec.compile_flex
+        and dev.type == "cuda"
+        and torch.cuda.get_device_properties(dev).total_memory >= 48_000_000_000
+    ):
+        eval_pack = max(pack_tokens, 98304)
+    else:
+        eval_pack = pack_tokens
+
+    ds: dict[SplitName, DownstreamViewDataset] = {
+        sp: build_downstream_dataset(
+            model.spec, stores[sp], cohort[sp], max_seq_len=max_len, code_remap=code_remap
+        )
+        for sp in ("train", "tuning", "held_out")
+    }
+
+    # Mode: zero-shot evaluation (1-pass analytical survival/query or batched rollout)
+    if spec.mode == "zeroshot":
+        tz0 = time.perf_counter()
+        zs_dir = od / "zeroshot"
+        base_vocab_n = int(model.spec.base_vocab_size or model.spec.vocab_size)
+        if isinstance(model, DelphiFoundationModel) and 0 <= model.no_event_token_id < base_vocab_n:
+            base_vocab_n = int(model.no_event_token_id)
+
+        # Combine checkpoint metadata (surv_spec + ckpt_vocab) with remapped site metadata so
+        # cross-site zero-shot retains all checkpoint death codes and numeric lab indicators.
+        death_set_all: set[int] = set()
+        if surv_spec is not None:
+            for d_id in surv_spec.death_ids:
+                if 3 <= int(d_id) < base_vocab_n:
+                    death_set_all.add(int(d_id))
+        if ckpt_vocab is not None and "code_id" in ckpt_vocab.columns:
+            if "is_death" in ckpt_vocab.columns:
+                for d_raw in ckpt_vocab.filter(pl.col("is_death"))["code_id"].to_list():
+                    if d_raw is not None and 3 <= int(d_raw) < base_vocab_n:
+                        death_set_all.add(int(d_raw))
+            c_col = next(
+                (c for c in ("canonical_key", "code_str", "code") if c in ckpt_vocab.columns),
+                None,
+            )
+            if c_col is not None:
+                for cid_r, tok_r in zip(
+                    ckpt_vocab["code_id"].to_list(), ckpt_vocab[c_col].to_list(), strict=False
+                ):
+                    if (
+                        cid_r is not None
+                        and 3 <= int(cid_r) < base_vocab_n
+                        and is_death_code_str(str(tok_r))
+                    ):
+                        death_set_all.add(int(cid_r))
+
+        raw_death_ids = stores["train"].detect_death_ids()
+        ckpt_has_num = np.zeros(int(model.spec.vocab_size), dtype=bool)
+        if (
+            ckpt_vocab is not None
+            and "code_id" in ckpt_vocab.columns
+            and "is_numeric" in ckpt_vocab.columns
+        ):
+            for c_raw in ckpt_vocab.filter(pl.col("is_numeric"))["code_id"].to_list():
+                if c_raw is not None and 3 <= int(c_raw) < base_vocab_n:
+                    ckpt_has_num[int(c_raw)] = True
+        if code_remap is not None:
+            for c in raw_death_ids:
+                if 0 <= int(c) < code_remap.size:
+                    mc = int(code_remap[int(c)])
+                    if 3 <= mc < base_vocab_n:
+                        death_set_all.add(mc)
+            site_hn = stores["train"].has_num_stats
+            for sc in np.flatnonzero(site_hn):
+                if 0 <= int(sc) < code_remap.size:
+                    mc = int(code_remap[int(sc)])
+                    if 3 <= mc < base_vocab_n:
+                        ckpt_has_num[mc] = True
+        else:
+            for c in raw_death_ids:
+                if 3 <= int(c) < base_vocab_n:
+                    death_set_all.add(int(c))
+            site_hn = np.asarray(stores["train"].has_num_stats, dtype=bool)
+            n_copy = min(base_vocab_n, site_hn.size)
+            ckpt_has_num[:n_copy] |= site_hn[:n_copy]
+        death_ids = sorted(death_set_all)
+
+        resolved_targets = _resolve_zeroshot_targets(
+            spec.zeroshot_target_codes,
+            vocab_size=base_vocab_n,
+            site_vocab=tr_vocab,
+            ckpt_vocab=ckpt_vocab,
+            code_remap=code_remap,
+            death_ids=death_ids,
+        )
+        death_set = set(death_ids)
+        # Use competing-death CIF on competing-risk tasks unless the target itself is death
+        target_is_death = bool(death_set) and all(
+            tail == 0 and cid in death_set for cid, tail in resolved_targets
+        )
+        use_competing_death = (spec.task_type == "competing_risk") and (not target_is_death)
+        allowed_vocab = _build_allowed_vocab_mask(model, ckpt_vocab)
+
+        p_tu, zs_meta_tu = _predict_zeroshot_probs(
+            model,
+            ds["tuning"],
+            surv_spec=surv_spec,
+            targets=resolved_targets,
+            zeroshot_method=spec.zeroshot_method,
+            horizon_days=spec.tar_days,
+            n_rollouts=spec.zeroshot_n_rollouts,
+            max_new_tokens=spec.zeroshot_max_new_tokens,
+            pack_tokens=eval_pack,
+            device=dev,
+            num_workers=spec.num_workers,
+            death_ids=death_ids,
+            target_is_death=target_is_death,
+            competing_death=use_competing_death,
+            has_num_stats=ckpt_has_num,
+            allowed_vocab_mask=allowed_vocab,
+        )
+        p_ho, zs_meta_ho = _predict_zeroshot_probs(
+            model,
+            ds["held_out"],
+            surv_spec=surv_spec,
+            targets=resolved_targets,
+            zeroshot_method=spec.zeroshot_method,
+            horizon_days=spec.tar_days,
+            n_rollouts=spec.zeroshot_n_rollouts,
+            max_new_tokens=spec.zeroshot_max_new_tokens,
+            pack_tokens=eval_pack,
+            device=dev,
+            num_workers=spec.num_workers,
+            death_ids=death_ids,
+            target_is_death=target_is_death,
+            competing_death=use_competing_death,
+            has_num_stats=ckpt_has_num,
+            allowed_vocab_mask=allowed_vocab,
+        )
+        extra_zs: dict[str, Any] = {
+            "recipe": model.spec.recipe_name,
+            "horizon_days": float(spec.tar_days),
+            "competing_death": bool(use_competing_death),
+            "seconds": round(time.perf_counter() - tz0, 2),
+            **zs_meta_ho,
+        }
+        if "rollout_coverage_mean" in zs_meta_tu:
+            extra_zs["tuning_rollout_coverage_mean"] = zs_meta_tu["rollout_coverage_mean"]
+        if spec.task_type == "competing_risk":
+            return {
+                "zeroshot": evaluate_and_save_competing_risk_probs(
+                    out_dir=zs_dir,
+                    tu_cohort=cohort["tuning"],
+                    p_tu=p_tu,
+                    ho_cohort=cohort["held_out"],
+                    p_ho=p_ho,
+                    tar_days=spec.tar_days,
+                    recalibrate_baseline_hazard=spec.recalibrate_baseline_hazard,
+                    extra=extra_zs,
+                )
+            }
+        return {
+            "zeroshot": evaluate_and_save_binary(
+                out_dir=zs_dir,
+                tu_cohort=cohort["tuning"],
+                p_tu=p_tu,
+                ho_cohort=cohort["held_out"],
+                p_ho=p_ho,
+                extra=extra_zs,
+                reference_preds=reference_preds,
+            )
+        }
+
+    # Precompute competing-risk exposures when task_type == "competing_risk"
+    surv_edges: NDArray[np.float64] | None = None
+    surv_tr_t: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    surv_tu_np: tuple[NDArray[np.float64], NDArray[np.int64], NDArray[np.int8]] | None = None
+    init_log_haz: NDArray[np.float64] | None = None
+    cause1_weight = 1.0
+    if spec.task_type == "competing_risk":
+        tr_et = cohort["train"].event_time_days
+        tr_ev = cohort["train"].event_type
+        ev_times_q = tr_et[tr_ev == 1]
+        if ev_times_q.size < spec.n_surv_bins:
+            ev_times_q = tr_et[tr_ev > 0]
+        surv_edges = make_interval_edges(
+            spec.tar_days,
+            n_bins=spec.n_surv_bins,
+            spacing=spec.surv_edge_spacing,
+            event_times=ev_times_q if spec.surv_edge_spacing == "quantile" else None,
+        )
+        e_tr, b_tr, c_tr = compute_exposures(
+            cohort["train"].event_time_days, cohort["train"].event_type, surv_edges
+        )
+        init_log_haz = marginal_log_hazards(e_tr, b_tr, c_tr)
+        if spec.cause1_balance:
+            n_c1 = int((c_tr == 1).sum())
+            n_c2 = int((c_tr == 2).sum())
+            cause1_weight = float(np.clip(math.sqrt(max(1, n_c2) / max(1, n_c1)), 1.0, 5.0))
+        surv_tr_t = (
+            torch.from_numpy(e_tr.astype(np.float32)).to(dev),
+            torch.from_numpy(b_tr.astype(np.int64)).to(dev),
+            torch.from_numpy(c_tr.astype(np.int8)).to(dev),
+        )
+        surv_tu_np = compute_exposures(
+            cohort["tuning"].event_time_days, cohort["tuning"].event_type, surv_edges
+        )
+
+    prior_p = float(np.clip(cohort["train"].labels.mean(), 1e-5, 1.0 - 1e-5))
+    prior_logit = math.log(prior_p / (1.0 - prior_p))
+    readout_kind = "linear" if spec.mode == "linear_probe" else spec.readout
+    clf = DownstreamClassifier(
+        model,
+        task_type=spec.task_type,
+        n_queries=spec.n_queries,
+        attn_dq=spec.attn_dq,
+        attn_dv=spec.attn_dv,
+        attn_dropout=spec.attn_dropout,
+        ep_use_x0=spec.ep_use_x0,
+        prior_logit=prior_logit,
+        n_surv_bins=spec.n_surv_bins,
+        init_log_haz=init_log_haz,
+        readout=readout_kind,
+    ).to(device=dev, dtype=torch.float32)
+
+    y_tr_t = torch.from_numpy(cohort["train"].labels.astype(np.float32)).to(dev)
+
+    def train_loss(
+        logits: torch.Tensor, ridx: torch.Tensor, reduction: str = "mean"
+    ) -> torch.Tensor:
+        if spec.task_type == "binary":
+            return F.binary_cross_entropy_with_logits(logits, y_tr_t[ridx], reduction=reduction)
+        assert surv_tr_t is not None
+        return pe_competing_risk_loss_torch(
+            logits,
+            surv_tr_t[0][ridx],
+            surv_tr_t[1][ridx],
+            surv_tr_t[2][ridx],
+            cause1_weight=cause1_weight,
+            cause2_weight=1.0,
+            reduction=reduction,
+        )
+
+    def eval_tuning_nll(
+        preds_tu: NDArray[np.float64],
+    ) -> tuple[float, float, NDArray[np.float64]]:
+        if spec.task_type == "binary":
+            if spec.calibrated_early_stop:
+                t_opt, ll_cal, p_cal = fit_temperature_binary(cohort["tuning"].labels, preds_tu)
+                return ll_cal, t_opt, p_cal
+            return bce_logloss(cohort["tuning"].labels, preds_tu), 1.0, preds_tu
+        assert surv_tu_np is not None
+        if spec.calibrated_early_stop:
+            d1, d2 = fit_baseline_hazard_recalibration(preds_tu, *surv_tu_np)
+            lh_cal = apply_baseline_hazard_recalibration(preds_tu, d1, d2)
+            nll_cal, c1_cal, _ = pe_competing_risk_nll_numpy(lh_cal, *surv_tu_np)
+            has_c2_tu = bool(np.any(surv_tu_np[2] == 2))
+            return (nll_cal if has_c2_tu else c1_cal), 1.0, preds_tu
+        nll, _, _ = pe_competing_risk_nll_numpy(preds_tu, *surv_tu_np)
+        return nll, 1.0, preds_tu
+
+    results: dict[str, Any] = {}
+    probe_key = "linear_probe" if spec.mode == "linear_probe" else "ep_probe"
+    ep_dir = od / probe_key
+    head_mods = clf.probe_head_modules()
+    warm_tu_nll = float("inf")
+    warm_temp = 1.0
+    warm_preds_tu: NDArray[np.float64] | None = None
+
+    cache_fingerprint: dict[str, Any] = {
+        "ckpt_sha256": ckpt_sha,
+        "cohort_name": cohort.name,
+        "task_type": spec.task_type,
+        "readout": readout_kind,
+        "calibrated_early_stop": bool(spec.calibrated_early_stop),
+        "cause1_balance": bool(spec.cause1_balance),
+        "recalibrate_baseline_hazard": bool(spec.recalibrate_baseline_hazard),
+        "tar_days": float(spec.tar_days),
+        "n_surv_bins": int(spec.n_surv_bins),
+        "surv_edge_spacing": str(spec.surv_edge_spacing),
+        "horizons_days": [float(h) for h in spec.horizons_days],
+        "n_queries": int(spec.n_queries),
+        "attn_dq": int(spec.attn_dq),
+        "attn_dv": int(spec.attn_dv),
+        "attn_dropout": float(spec.attn_dropout),
+        "ep_use_x0": bool(spec.ep_use_x0),
+        "lr_probe": float(spec.lr_probe),
+        "weight_decay": float(spec.weight_decay),
+        "probe_epochs": int(spec.probe_epochs),
+        "probe_max_steps": int(spec.probe_max_steps),
+        "max_seq_len": int(max_len),
+        "n_tr": len(cohort["train"]),
+        "n_tu": len(cohort["tuning"]),
+        "n_ho": len(cohort["held_out"]),
+        "pos_tr": int(cohort["train"].labels.sum()),
+        "pos_tu": int(cohort["tuning"].labels.sum()),
+        "seed": int(spec.seed),
+    }
+
+    # Stage 1: Frozen Readout Probe (reuse cached safetensors ONLY when explicitly enabled AND
+    # fingerprint matches ckpt/cohort/head dims/seed)
+    cache_hit = (
+        spec.mode in ("ft", "both")
+        and spec.reuse_cached_probe
+        and load_adapter_state(head_mods, ep_dir, expected_meta=cache_fingerprint)
+    )
+    if cache_hit:
+        raw_cached_tu = predict_all(
+            clf, ds["tuning"], pack_tokens=eval_pack, device=dev, num_workers=spec.num_workers
+        )
+        warm_tu_nll, warm_temp, warm_preds_tu = eval_tuning_nll(raw_cached_tu)
+        if spec.mode == "both":
+            sum_fp = ep_dir / "summary.json"
+            if sum_fp.exists():
+                results[probe_key] = json.loads(sum_fp.read_text())
+            else:
+                preds_ho_cached = predict_all(
+                    clf,
+                    ds["held_out"],
+                    pack_tokens=eval_pack,
+                    device=dev,
+                    num_workers=spec.num_workers,
+                )
+                if spec.task_type == "binary" and spec.calibrated_early_stop:
+                    preds_ho_cached = apply_temperature_probs(preds_ho_cached, warm_temp)
+                if spec.task_type == "binary":
+                    results[probe_key] = evaluate_and_save_binary(
+                        out_dir=ep_dir,
+                        tu_cohort=cohort["tuning"],
+                        p_tu=warm_preds_tu,
+                        ho_cohort=cohort["held_out"],
+                        p_ho=preds_ho_cached,
+                        reference_preds=reference_preds,
+                    )
+                else:
+                    assert surv_edges is not None
+                    results[probe_key] = evaluate_and_save_competing_risk(
+                        out_dir=ep_dir,
+                        tu_cohort=cohort["tuning"],
+                        lh_tu=warm_preds_tu,
+                        ho_cohort=cohort["held_out"],
+                        lh_ho=preds_ho_cached,
+                        edges=surv_edges,
+                        horizons=spec.horizons_days,
+                        apply_recalibration=spec.recalibrate_baseline_hazard,
+                    )
+    elif spec.mode in ("ep_probe", "linear_probe", "both", "ft"):
+        ta0 = time.perf_counter()
+        for p in clf.model.parameters():
+            p.requires_grad = False
+        for mod in head_mods:
+            for p in mod.parameters():
+                p.requires_grad = True
+        head_params = [p for m in head_mods for p in m.parameters() if p.requires_grad]
+        probe_groups = _split_decay_groups(
+            head_mods, lr=spec.lr_probe, weight_decay=spec.weight_decay
+        )
+        opt_a = torch.optim.AdamW(
+            probe_groups, betas=(0.9, 0.95), eps=1e-8, fused=_all_params_cuda(probe_groups)
+        )
+        ap_pack = (
+            eval_pack
+            if (float(ds["train"].exact_lens.sum()) / max(1, eval_pack) >= 40.0)
+            else pack_tokens
+        )
+        ap_sampler = PackedBatchSampler(
+            ds["train"].exact_lens, pack_tokens=ap_pack, shuffle=True, seed=spec.seed
+        )
+        if len(ap_sampler) == 0:
+            raise DataError("Training cohort produced 0 packed batches for probing")
+        ap_collate = functools.partial(collate_packed, fixed_total_len=ap_pack, strict_no_drop=True)
+        ap_steps_ep = max(1, len(ap_sampler))
+        ap_epochs = min(8, max(spec.probe_epochs, math.ceil(250 / ap_steps_ep)))
+        ap_tot = ap_steps_ep * ap_epochs
+        if spec.probe_max_steps > 0 and ap_tot > spec.probe_max_steps:
+            ap_tot = int(spec.probe_max_steps)
+            ap_epochs = max(1, math.ceil(ap_tot / ap_steps_ep))
+        ap_eval_every = max(500, ap_tot // 5) if ap_steps_ep > 1500 else 0
+        ap_warm = max(1, int(0.10 * ap_tot))
+
+        best_ap_nll = float("inf")
+        best_ap_temp = 1.0
+        best_ap_preds_tu: NDArray[np.float64] | None = None
+        best_ap_states: list[dict[str, torch.Tensor]] | None = None
+        best_ap_ep = 0.0
+        ap_step = 0
+        ap_no_imp = 0
+        ap_done = False
+
+        for ep in range(1, ap_epochs + 1):
+            ap_sampler.set_epoch(1000 + ep)
+            tr_loader = DataLoader(
+                ds["train"],
+                batch_sampler=ap_sampler,
+                num_workers=spec.num_workers,
+                pin_memory=(dev.type == "cuda"),
+                collate_fn=ap_collate,
+            )
+            cur_ep_steps = max(1, len(tr_loader))
+            clf.model.eval()
+            for mod in head_mods:
+                mod.train()
+            for b_idx, batch in enumerate(tr_loader, start=1):
+                mult = (
+                    (ap_step + 1) / ap_warm
+                    if ap_step < ap_warm
+                    else 0.05
+                    + 0.95
+                    * 0.5
+                    * (
+                        1.0
+                        + math.cos(
+                            math.pi * min(1.0, (ap_step - ap_warm) / max(1, ap_tot - ap_warm))
+                        )
+                    )
+                )
+                for pg in opt_a.param_groups:
+                    pg["lr"] = spec.lr_probe * mult
+                bg = batch.to(dev)
+                opt_a.zero_grad(set_to_none=True)
+                loss = train_loss(clf.forward_logits(bg, frozen_backbone=True), bg.row_indices)
+                if not bool(torch.isfinite(loss).item()):
+                    raise TrainingError(f"Non-finite probe loss at step={ap_step + 1}")
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(head_params, 1.0)
+                if not bool(torch.isfinite(gn).item()):
+                    opt_a.zero_grad(set_to_none=True)
+                    raise TrainingError(f"Non-finite probe grad_norm at step={ap_step + 1}")
+                opt_a.step()
+                ap_step += 1
+
+                is_last_batch_of_run = ep == ap_epochs and b_idx == cur_ep_steps
+                do_eval = (
+                    ap_eval_every > 0
+                    and (ap_step % ap_eval_every == 0 or ap_step >= ap_tot or is_last_batch_of_run)
+                ) or (
+                    ap_eval_every == 0
+                    and (b_idx == cur_ep_steps or ap_step >= ap_tot or is_last_batch_of_run)
+                )
+                if do_eval:
+                    preds_tu_raw = predict_all(
+                        clf,
+                        ds["tuning"],
+                        pack_tokens=eval_pack,
+                        device=dev,
+                        num_workers=spec.num_workers,
+                    )
+                    clf.model.eval()
+                    for mod in head_mods:
+                        mod.train()
+                    tu_nll, tu_temp, preds_tu_sel = eval_tuning_nll(preds_tu_raw)
+                    if not math.isfinite(tu_nll):
+                        raise TrainingError(
+                            f"Non-finite tuning NLL ({tu_nll}) during Stage-1 probe "
+                            f"at step={ap_step}"
+                        )
+                    if tu_nll < best_ap_nll - 1e-5:
+                        best_ap_nll = tu_nll
+                        best_ap_temp = tu_temp
+                        best_ap_preds_tu = preds_tu_sel
+                        best_ap_ep = round((ep - 1) + b_idx / cur_ep_steps, 2)
+                        ap_no_imp = 0
+                        best_ap_states = [
+                            {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
+                            for m in head_mods
+                        ]
+                    else:
+                        ap_no_imp += 1
+                    if ap_step >= ap_tot or (spec.patience > 0 and ap_no_imp >= spec.patience):
+                        ap_done = True
+                        break
+            if ap_done:
+                break
+
+        if best_ap_states is not None:
+            for mod, st in zip(head_mods, best_ap_states, strict=True):
+                mod.load_state_dict(st, strict=True)
+        if best_ap_preds_tu is None:
+            raise TrainingError(
+                "Stage-1 probe completed without producing finite tuning predictions"
+            )
+        warm_preds_tu = best_ap_preds_tu
+        warm_tu_nll = best_ap_nll
+        warm_temp = best_ap_temp
+        save_adapter_state(
+            head_mods,
+            ep_dir,
+            meta={**cache_fingerprint, "best_epoch": best_ap_ep, "steps_run": ap_step},
+        )
+        preds_ho_ap = predict_all(
+            clf, ds["held_out"], pack_tokens=eval_pack, device=dev, num_workers=spec.num_workers
+        )
+        if spec.task_type == "binary" and spec.calibrated_early_stop:
+            preds_ho_ap = apply_temperature_probs(preds_ho_ap, best_ap_temp)
+        extra_ap = {
+            "readout": readout_kind,
+            "best_epoch": best_ap_ep,
+            "steps_run": ap_step,
+            "head_params": int(sum(p.numel() for p in head_params)),
+            "calibrated_early_stop": bool(spec.calibrated_early_stop),
+            "temp_cal": float(best_ap_temp),
+            "seconds": round(time.perf_counter() - ta0, 2),
+        }
+        if spec.task_type == "binary":
+            ep_summary = evaluate_and_save_binary(
+                out_dir=ep_dir,
+                tu_cohort=cohort["tuning"],
+                p_tu=best_ap_preds_tu,
+                ho_cohort=cohort["held_out"],
+                p_ho=preds_ho_ap,
+                extra=extra_ap,
+                reference_preds=reference_preds,
+            )
+        else:
+            assert surv_edges is not None
+            ep_summary = evaluate_and_save_competing_risk(
+                out_dir=ep_dir,
+                tu_cohort=cohort["tuning"],
+                lh_tu=best_ap_preds_tu,
+                ho_cohort=cohort["held_out"],
+                lh_ho=preds_ho_ap,
+                edges=surv_edges,
+                horizons=spec.horizons_days,
+                apply_recalibration=spec.recalibrate_baseline_hazard,
+                extra=extra_ap,
+            )
+        if spec.mode in ("ep_probe", "linear_probe", "both"):
+            results[probe_key] = ep_summary
+
+    # Stage 2: Warm-started End-to-End FP32 Fine-Tuning with LLRD, optional L2-SP/EMA/grad-accum
+    if spec.mode in ("ft", "both"):
+        tf0 = time.perf_counter()
+        if warm_preds_tu is None:
+            raw_warm_tu = predict_all(
+                clf, ds["tuning"], pack_tokens=eval_pack, device=dev, num_workers=spec.num_workers
+            )
+            warm_tu_nll, warm_temp, warm_preds_tu = eval_tuning_nll(raw_warm_tu)
+
+        for p in clf.parameters():
+            p.requires_grad = True
+        use_l2_sp = spec.l2_sp > 0.0
+        opt = build_llrd_optimizer(
+            clf,
+            lr_backbone=spec.lr_backbone,
+            lr_head=spec.lr_head,
+            llrd=spec.llrd,
+            weight_decay=spec.weight_decay,
+            lr_attn=spec.lr_attn,
+            lr_plr=spec.lr_plr if spec.lr_plr > 0.0 else None,
+            backbone_weight_decay=0.0 if use_l2_sp else spec.weight_decay,
+        )
+        l2_sp_groups: list[tuple[dict[str, Any], list[torch.Tensor], list[torch.Tensor]]] = []
+        if use_l2_sp:
+            bb_anchor: dict[int, torch.Tensor] = {}
+            for name, p in clf.model.named_parameters():
+                is_emb = "code_emb" in name or "tail_emb" in name
+                is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
+                is_scale = "x0_res_scale" in name or "x0_in_scale" in name
+                if p.requires_grad and p.ndim >= 2 and not is_emb and not is_bias and not is_scale:
+                    bb_anchor[id(p)] = p.detach().clone()
+            for pg in opt.param_groups:
+                ps = [p for p in pg["params"] if id(p) in bb_anchor]
+                if ps:
+                    l2_sp_groups.append((pg, ps, [bb_anchor[id(p)] for p in ps]))
+
+        use_ema = spec.ema_decay > 0.0
+        ema_shadow: dict[str, torch.Tensor] | None = (
+            {k: v.detach().clone() for k, v in clf.state_dict().items() if v.is_floating_point()}
+            if use_ema
+            else None
+        )
+
+        ft_pack = pack_tokens
+        if float(ds["train"].exact_lens.sum()) / max(1, ft_pack) < 40.0:
+            ft_pack = max(min_pack, min(ft_pack, 16384))
+        tr_sampler = PackedBatchSampler(
+            ds["train"].exact_lens, pack_tokens=ft_pack, shuffle=True, seed=spec.seed
+        )
+        if len(tr_sampler) == 0:
+            raise DataError("Training cohort produced 0 packed batches for fine-tuning")
+        ft_collate = functools.partial(collate_packed, fixed_total_len=ft_pack, strict_no_drop=True)
+        min_bp = int(spec.min_batch_patients)
+        steps_ep = _count_opt_steps_per_epoch(tr_sampler._batches, min_bp)
+        n_epochs = min(
+            spec.ft_max_epochs, max(spec.ft_epochs, math.ceil(spec.min_steps / steps_ep))
+        )
+        total_steps = steps_ep * n_epochs
+        if spec.ft_max_steps > 0 and total_steps > spec.ft_max_steps:
+            total_steps = int(spec.ft_max_steps)
+            n_epochs = max(1, math.ceil(total_steps / steps_ep))
+        if spec.evals_per_epoch > 0:
+            ft_eval_every = (
+                max(250, total_steps // max(6, spec.evals_per_epoch * n_epochs))
+                if steps_ep > 1500
+                else 0
+            )
+            min_early_stop_step = min(steps_ep, total_steps // 2)
+        else:
+            ft_eval_every = max(500, total_steps // 6) if steps_ep > 1500 else 0
+            min_early_stop_step = (
+                int(0.65 * total_steps)
+                if ft_eval_every > 0
+                else max(steps_ep, int(0.65 * total_steps))
+            )
+        warmup = max(1, int(0.10 * total_steps))
+        base_lrs = [float(pg["lr"]) for pg in opt.param_groups]
+
+        best_tu_nll = warm_tu_nll
+        best_temp = warm_temp
+        best_preds_tu = warm_preds_tu.copy()
+        best_state = {k: v.detach().cpu().clone() for k, v in clf.state_dict().items()}
+        best_ep = 0.0
+        no_imp = 0
+        gstep = 0
+        stop_early = False
+
+        for ep in range(1, n_epochs + 1):
+            tr_sampler.set_epoch(ep)
+            ep_opt_total = _count_opt_steps_per_epoch(tr_sampler._batches, min_bp)
+            if ft_eval_every == 0:
+                if spec.evals_per_epoch > 0:
+                    k_ev = int(spec.evals_per_epoch)
+                    eval_pts = {max(1, round(k * ep_opt_total / k_ev)) for k in range(1, k_ev + 1)}
+                elif ep_opt_total >= 300:
+                    eval_pts = {max(1, ep_opt_total // 2), ep_opt_total}
+                else:
+                    eval_pts = {ep_opt_total}
+            else:
+                eval_pts = set()
+
+            tr_loader = DataLoader(
+                ds["train"],
+                batch_sampler=tr_sampler,
+                num_workers=spec.num_workers,
+                pin_memory=(dev.type == "cuda"),
+                collate_fn=ft_collate,
+            )
+            n_micro = len(tr_loader)
+            clf.train()
+            opt.zero_grad(set_to_none=True)
+            acc_patients = 0
+            ep_opt_step = 0
+
+            for b_idx, batch in enumerate(tr_loader, start=1):
+                bg = batch.to(dev)
+                n_b = int(bg.row_indices.numel())
+                logits = clf.forward_logits(bg, frozen_backbone=False)
+
+                if min_bp > 0:
+                    loss_sum = train_loss(logits, bg.row_indices, reduction="sum")
+                    if not bool(torch.isfinite(loss_sum).item()):
+                        raise TrainingError(f"Non-finite fine-tune loss at step={gstep + 1}")
+                    (loss_sum / float(min_bp)).backward()
+                    acc_patients += n_b
+                    if acc_patients < min_bp and b_idx < n_micro:
+                        continue
+                    scale = float(min_bp) / float(max(1, acc_patients))
+                    if abs(scale - 1.0) > 1e-6:
+                        for p in clf.parameters():
+                            if p.grad is not None:
+                                p.grad.mul_(scale)
+                    acc_patients = 0
+                else:
+                    loss = train_loss(logits, bg.row_indices, reduction="mean")
+                    if not bool(torch.isfinite(loss).item()):
+                        raise TrainingError(f"Non-finite fine-tune loss at step={gstep + 1}")
+                    loss.backward()
+
+                mult = (
+                    (gstep + 1) / warmup
+                    if gstep < warmup
+                    else 0.05
+                    + 0.95
+                    * 0.5
+                    * (
+                        1.0
+                        + math.cos(
+                            math.pi * min(1.0, (gstep - warmup) / max(1, total_steps - warmup))
+                        )
+                    )
+                )
+                for pg, blr in zip(opt.param_groups, base_lrs, strict=True):
+                    pg["lr"] = blr * mult
+
+                gn = torch.nn.utils.clip_grad_norm_(clf.parameters(), 1.0)
+                if not bool(torch.isfinite(gn).item()):
+                    opt.zero_grad(set_to_none=True)
+                    raise TrainingError(f"Non-finite fine-tune grad_norm at step={gstep + 1}")
+                opt.step()
+                if use_l2_sp and l2_sp_groups:
+                    with torch.no_grad():
+                        for pg, ps, p0s in l2_sp_groups:
+                            step_sp = min(0.5, float(pg["lr"]) * spec.l2_sp)
+                            if step_sp > 0.0:
+                                for p, p0 in zip(ps, p0s, strict=True):
+                                    p.lerp_(p0, step_sp)
+                opt.zero_grad(set_to_none=True)
+                gstep += 1
+                ep_opt_step += 1
+
+                if use_ema and ema_shadow is not None:
+                    d_eff = min(spec.ema_decay, (1.0 + gstep) / (10.0 + gstep))
+                    with torch.no_grad():
+                        for k, v in clf.state_dict().items():
+                            if k in ema_shadow:
+                                ema_shadow[k].lerp_(v.detach(), 1.0 - d_eff)
+
+                is_final_ft_step = ep == n_epochs and ep_opt_step == ep_opt_total
+                do_eval = (
+                    ft_eval_every > 0
+                    and (gstep % ft_eval_every == 0 or gstep >= total_steps or is_final_ft_step)
+                ) or (
+                    ft_eval_every == 0
+                    and (ep_opt_step in eval_pts or gstep >= total_steps or is_final_ft_step)
+                )
+                if do_eval:
+                    live_backup: dict[str, torch.Tensor] | None = None
+                    if use_ema and ema_shadow is not None:
+                        live_backup = {
+                            k: v.detach().clone()
+                            for k, v in clf.state_dict().items()
+                            if k in ema_shadow
+                        }
+                        with torch.no_grad():
+                            sd_cur = clf.state_dict()
+                            for k, v_ema in ema_shadow.items():
+                                sd_cur[k].copy_(v_ema)
+                    preds_tu_raw = predict_all(
+                        clf,
+                        ds["tuning"],
+                        pack_tokens=eval_pack,
+                        device=dev,
+                        num_workers=spec.num_workers,
+                    )
+                    tu_nll, tu_temp, preds_tu_sel = eval_tuning_nll(preds_tu_raw)
+                    if not math.isfinite(tu_nll):
+                        raise TrainingError(
+                            f"Non-finite tuning NLL ({tu_nll}) during fine-tuning at step={gstep}"
+                        )
+                    if tu_nll < best_tu_nll - 1e-5:
+                        best_tu_nll = tu_nll
+                        best_temp = tu_temp
+                        best_preds_tu = preds_tu_sel
+                        best_ep = round((ep - 1) + ep_opt_step / max(1, ep_opt_total), 2)
+                        no_imp = 0
+                        best_state = {
+                            k: v.detach().cpu().clone() for k, v in clf.state_dict().items()
+                        }
+                    else:
+                        no_imp += 1
+                    if live_backup is not None:
+                        with torch.no_grad():
+                            sd_cur = clf.state_dict()
+                            for k, v_live in live_backup.items():
+                                sd_cur[k].copy_(v_live)
+                    clf.train()
+                    if gstep >= total_steps or (
+                        spec.patience > 0
+                        and gstep >= min_early_stop_step
+                        and no_imp >= spec.patience
+                    ):
+                        stop_early = True
+                        break
+            if stop_early:
+                break
+
+        clf.load_state_dict(best_state, strict=True)
+        ft_dir = od / "ft"
+        if spec.save_ft_checkpoint:
+            save_checkpoint(
+                clf.model,
+                ft_dir / "backbone",
+                surv_spec=surv_spec,
+                vocab_df=ckpt_vocab,
+                extra_meta={"best_epoch": best_ep, "steps_run": gstep, "cohort": cohort.name},
+            )
+            save_adapter_state(
+                clf.probe_head_modules(),
+                ft_dir,
+                meta={**cache_fingerprint, "best_epoch": best_ep, "steps_run": gstep},
+            )
+        preds_ho_ft = predict_all(
+            clf, ds["held_out"], pack_tokens=eval_pack, device=dev, num_workers=spec.num_workers
+        )
+        if spec.task_type == "binary" and spec.calibrated_early_stop:
+            preds_ho_ft = apply_temperature_probs(preds_ho_ft, best_temp)
+        extra_ft = {
+            "readout": readout_kind,
+            "best_epoch": best_ep,
+            "steps_run": gstep,
+            "l2_sp": float(spec.l2_sp),
+            "ema_decay": float(spec.ema_decay),
+            "min_batch_patients": min_bp,
+            "calibrated_early_stop": bool(spec.calibrated_early_stop),
+            "temp_cal": float(best_temp),
+            "cause1_weight": float(cause1_weight),
+            "seconds": round(time.perf_counter() - tf0, 2),
+        }
+        if spec.task_type == "binary":
+            results["ft"] = evaluate_and_save_binary(
+                out_dir=ft_dir,
+                tu_cohort=cohort["tuning"],
+                p_tu=best_preds_tu,
+                ho_cohort=cohort["held_out"],
+                p_ho=preds_ho_ft,
+                extra=extra_ft,
+                reference_preds=reference_preds,
+            )
+        else:
+            assert surv_edges is not None
+            results["ft"] = evaluate_and_save_competing_risk(
+                out_dir=ft_dir,
+                tu_cohort=cohort["tuning"],
+                lh_tu=best_preds_tu,
+                ho_cohort=cohort["held_out"],
+                lh_ho=preds_ho_ft,
+                edges=surv_edges,
+                horizons=spec.horizons_days,
+                apply_recalibration=spec.recalibrate_baseline_hazard,
+                extra=extra_ft,
+            )
+
+    return results

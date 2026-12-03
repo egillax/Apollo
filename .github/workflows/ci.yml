@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, v2]
+  pull_request:
+    branches: [main, v2]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Verify lockfile is up to date
+        run: uv lock --check
+
+      - name: Install CPU dependencies
+        run: |
+          uv venv
+          uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+          uv pip install --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match -e . --group dev
+
+      - name: Ruff format check
+        run: .venv/bin/ruff format --check src tests
+
+      - name: Ruff lint
+        run: .venv/bin/ruff check src tests
+
+      - name: Static type check (ty)
+        run: .venv/bin/ty check src tests
+
+      - name: Architecture layer contracts (import-linter)
+        run: .venv/bin/lint-imports
+
+      - name: Unit, causality, parity, and integration tests
+        run: .venv/bin/pytest -m "not gpu and not fla" -q

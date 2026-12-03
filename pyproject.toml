@@ -1,0 +1,148 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ohdsi-apollo"
+version = "2.0.0.dev0"
+description = "Foundation models for longitudinal EHR data on OMOP CDM and MEDS"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE.md"]
+requires-python = ">=3.11"
+authors = [{ name = "The OHDSI Apollo authors" }]
+keywords = ["OHDSI", "OMOP", "MEDS", "EHR", "foundation-models", "survival-analysis"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pyarrow>=15",
+    "polars>=1.0",
+    "duckdb>=1.1",
+    "torch>=2.6",
+    "safetensors>=0.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/OHDSI/Apollo"
+Repository = "https://github.com/OHDSI/Apollo"
+Issues = "https://github.com/OHDSI/Apollo/issues"
+
+[project.optional-dependencies]
+fla = ["flash-linear-attention>=0.2"]
+flash = ["flash-attn>=2.6"]
+cohorts = ["ohdsi-circepy>=0.3.0"]
+# Optional OHDSI/prognos peer bridge (install OHDSI/prognos separately until published to PyPI)
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-xdist>=3.6",
+    "hypothesis>=6.100",
+    "ruff>=0.9",
+    "ty>=0.0.1a1",
+    "import-linter>=2.1",
+]
+
+[project.scripts]
+apollo = "apollo.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/apollo"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "D", "ANN", "RUF"]
+ignore = ["D105", "D107", "RUF009"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D", "ANN"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["src/apollo"]
+
+[[tool.ty.overrides]]
+include = [
+    "src/apollo/modeling/backbones/hybrid_gdn2.py",
+    "src/apollo/bridge/prognos.py",
+]
+
+[tool.ty.overrides.rules]
+import-not-found = "ignore"
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers"
+testpaths = ["tests"]
+markers = [
+    "gpu: requires a CUDA GPU",
+    "fla: requires optional flash-linear-attention",
+    "slow: end-to-end integration tests",
+]
+
+# Strict layered software architecture enforced in CI (mirrors OHDSI/prognos).
+[tool.importlinter]
+root_package = "apollo"
+exclude_type_checking_imports = true
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Layers: cli/recipes/bridge -> workflows -> engine -> modeling -> data -> _kernels -> core"
+type = "layers"
+layers = [
+    "apollo.cli : apollo.recipes : apollo.bridge",
+    "apollo.workflows",
+    "apollo.engine",
+    "apollo.modeling",
+    "apollo.data",
+    "apollo._kernels",
+    "apollo.core",
+]
+
+[[tool.importlinter.contracts]]
+name = "Core layer has zero ML/DB/optional-stack imports"
+type = "forbidden"
+source_modules = ["apollo.core"]
+forbidden_modules = [
+    "torch",
+    "safetensors",
+    "duckdb",
+    "polars",
+    "pyarrow",
+    "fla",
+    "prognos",
+    "circe",
+]
+
+[[tool.importlinter.contracts]]
+name = "Nothing inside apollo imports the optional prognos bridge"
+type = "forbidden"
+source_modules = [
+    "apollo.core",
+    "apollo._kernels",
+    "apollo.data",
+    "apollo.modeling",
+    "apollo.engine",
+    "apollo.workflows",
+    "apollo.recipes",
+    "apollo.cli",
+]
+forbidden_modules = ["apollo.bridge"]

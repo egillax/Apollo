@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import polars as pl
+
+import apollo
+from apollo.data.builder import TimelineStoreBuilder
+
+
+def test_ingest_omop_duckdb_and_followup_join(tmp_path: Path) -> None:
+    db_path = tmp_path / "omop.duckdb"
+    splits_fp = tmp_path / "subject_splits.parquet"
+    labels_dir = tmp_path / "labels"
+    labels_dir.mkdir()
+    fu_fp = tmp_path / "followup.parquet"
+
+    con = duckdb.connect(str(db_path))
+    con.execute(
+        """
+        CREATE TABLE person (
+            person_id BIGINT, gender_concept_id INTEGER,
+            year_of_birth INTEGER, month_of_birth INTEGER, day_of_birth INTEGER,
+            care_site_id INTEGER
+        );
+        CREATE TABLE observation_period (
+            person_id BIGINT, observation_period_start_date DATE, observation_period_end_date DATE
+        );
+        CREATE TABLE death (person_id BIGINT, death_date DATE);
+        CREATE TABLE condition_occurrence (
+            person_id BIGINT, condition_concept_id INTEGER, condition_start_date DATE
+        );
+        CREATE TABLE measurement (
+            person_id BIGINT, measurement_concept_id INTEGER, measurement_date DATE,
+            value_as_number DOUBLE, unit_concept_id INTEGER
+        );
+        """
+    )
+
+    rng = np.random.default_rng(42)
+    split_rows = []
+    label_rows_by_split: dict[str, list[dict[str, object]]] = {
+        "train": [],
+        "tuning": [],
+        "held_out": [],
+    }
+    fu_rows = []
+
+    for split, s0, n_subj in (("train", 1, 30), ("tuning", 101, 10), ("held_out", 201, 10)):
+        for i in range(n_subj):
+            pid = s0 + i
+            split_rows.append({"subject_id": pid, "split": split})
+            g = 8507 if i % 2 == 0 else 8532
+            con.execute("INSERT INTO person VALUES (?, ?, 1962, 5, 10, ?)", [pid, g, i % 4])
+            con.execute(
+                "INSERT INTO observation_period VALUES (?, DATE '2015-01-01', DATE '2024-12-31')",
+                [pid],
+            )
+            if i % 5 == 0:
+                con.execute("INSERT INTO death VALUES (?, DATE '2023-06-01')", [pid])
+            con.execute(
+                "INSERT INTO condition_occurrence VALUES (?, 320128, DATE '2019-03-10')", [pid]
+            )
+            use_mmol = i % 2 == 1
+            for k in range(6):
+                z = float(rng.normal(0.0, 1.0))
+                val = (5.5 + z) if use_mmol else (99.0 + 18.0 * z)
+                unit = 8753 if use_mmol else 8840
+                dt = date(2020, 1, 1) + timedelta(days=k * 30)
+                con.execute(
+                    "INSERT INTO measurement VALUES (?, 3004501, ?, ?, ?)", [pid, dt, val, unit]
+                )
+            pred_t = datetime(2021, 1, 1, tzinfo=UTC)
+            label_rows_by_split[split].append(
+                {"subject_id": pid, "prediction_time": pred_t, "boolean_value": i % 3 == 0}
+            )
+            ev_type = 1 if i % 3 == 0 else (2 if i % 5 == 0 else 0)
+            fu_rows.append(
+                {
+                    "subject_id": pid,
+                    "prediction_time": datetime(2021, 1, 1),  # tz-naive on purpose
+                    "event_time_days": 300.0 if ev_type > 0 else 1095.0,
+                    "event_type": ev_type,
+                }
+            )
+    con.close()
+
+    pl.DataFrame(split_rows).write_parquet(splits_fp)
+    for sp, rows in label_rows_by_split.items():
+        pl.DataFrame(rows).write_parquet(labels_dir / f"{sp}.parquet")
+    pl.DataFrame(fu_rows).write_parquet(fu_fp)
+
+    stores = apollo.ingest_omop_duckdb(
+        db_path,
+        tmp_path / "omop_store",
+        subject_splits_path=splits_fp,
+        builder_config=TimelineStoreBuilder(min_patient_count=2, min_numeric_count=10),
+    )
+    tr = stores["train"]
+    assert tr.n_subjects == 30
+    assert len(tr.detect_death_ids()) == 1
+    assert tr.vocab_df is not None
+    gluc_cid = int(tr.vocab_df.filter(pl.col("omop_concept_id") == 3004501)["code_id"][0])
+    mask = np.asarray(tr.codes) == gluc_cid
+    units = np.asarray(tr.unit_id)[mask]
+    zs = np.asarray(tr.num_z)[mask]
+    uniq_u = sorted(int(u) for u in np.unique(units) if int(u) > 0)
+    assert len(uniq_u) == 2
+    for u in uniq_u:
+        assert abs(float(np.median(zs[units == u]))) < 0.05
+
+    cohort = apollo.TaskCohort.from_meds(
+        labels_dir,
+        stores,
+        task_type="competing_risk",
+        followup_parquet=fu_fp,
+        max_seq_len=64,
+    )
+    assert len(cohort["train"]) == 30
+    assert len(cohort["held_out"]) == 10
+    assert int((cohort["train"].event_type == 1).sum()) > 0
+    assert int((cohort["train"].event_type == 2).sum()) > 0

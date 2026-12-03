@@ -1,77 +1,116 @@
-Assessment of Pre-trained Observational Large Longitudinal models in OHDSI (APOLLO)
-===================================================================================
+# OHDSI/Apollo v2
 
-[![Build Status](https://github.com/OHDSI/Apollo/workflows/Build-and-test/badge.svg)](https://github.com/OHDSI/Apollo/actions?query=workflow%3ABuild-and-test)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE.md)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 
-## Introduction
-This Python package is for building and evaluating large general pre-trained models on data in the OMOP Common Data Model (CDM) format. The models are fitted on the structured data (concepts) in the CDM, not any natural language. We aim to evaluate these models on various tasks, such as patient-level prediction (either zero-shot or fine-tuned).
+**Foundation models for longitudinal EHR data on OMOP CDM and MEDS.**
 
-# Overview
-This package assumes the [GeneralPretrainedModelTools](https://github.com/OHDSI/GeneralPretrainedModelTools) R package has been executed to retrieve (a sample of) the CDM data to local Parquet files. After this, a 'cdm_processor' must be run to convert the data to sequence data suitable for a large language model. TODO: how to go from here. 
+Apollo v2 is a ground-up Python rewrite of `OHDSI/Apollo` designed as a standalone peer to
+[`OHDSI/Circepy`](https://github.com/OHDSI/Circepy) (cohorts) and
+[`OHDSI/prognos`](https://github.com/OHDSI/prognos) (patient-level prediction).
 
-## Getting Started
+## Architecture Highlights
 
-### Pre-requisite
-The project is built in python 3.10, and project dependency needs to be installed 
+- **Dual Native Ingest (OMOP CDM + MEDS):** Streams OMOP CDM 5.x databases (DuckDB, Parquet
+  directories, or open DuckDB connections) or MEDS v0.3/v0.4 parquet shards directly into a
+  single zero-copy memory-mapped binary CSR store (`TimelineStore v2`) — with zero
+  `meds-torch-data` dependency, multi-observation-period CSR spans, structured visit spans,
+  and compact `concept_ancestor` ontology tables.
+- **Cross-Site Unit-Invariant Vocabulary & Tail-Refined Numerics:** Uses canonical
+  `OMOP:<concept_id>` identity paired with train-only per-`(concept, unit)` robust median/IQR
+  and 33-point tail-refined quantiles (`0.001..0.999`, immune to single-value data-entry
+  outliers) so `mmol/L` and `mg/dL` never collide and checkpoints transfer cleanly across sites.
+- **5 Orthogonal Protocols & Paper-Faithful Causal Model Zoo:** Decouples `TimelineView`,
+  `Backbone`, `PretrainObjective`, `DownstreamAdapter`, and `Recipe` so **UnifiedV3**,
+  **UnifiedV2**, **MOTOR**, **CEHR-GPT**, **EveryQuery**, **Delphi-2M**, **ETHOS/MEICAR**, and
+  **CLMBR-T** run apples-to-apples via resumable `benchmark_recipes(...)` on identical patient
+  timelines, splits, and evaluators.
+- **Unified Architecture v3 (`UnifiedV3`):** Continuous-Time GatedDeltaNet-2 (`CT-GDN2` with
+  `log1p(dt_min)` decay and zero simultaneous-panel erasure), all-layer `x0`-mixin + zero-init
+  Pre-LM SwiGLU bridge (tied `lm_head` with activation-checkpointed chunked CE), Prefix-Exempt
+  Time-ALiBi with chronic zero-slope heads, code-conditioned bilinear PLE+PLR with causal
+  within-code `delta_z`, and optional OMOP `concept_ancestor` survival target rollup.
+- **Clinical & Security Rigor:** Blanche et al. (2013) IPCW competing-risk evaluation, linear /
+  geometric / empirical-quantile survival interval edges, exact closed-form cause-specific
+  baseline-hazard recalibration, L2-SP / EMA / calibrated-early-stop fine-tuning, `hypothesis`
+  causal-leakage fuzzing, zero-pickle `safetensors` + JSON checkpoints, air-gap friendly Docker
+  packaging (`docker/Dockerfile.airgapped`), and aggregate-only exports with small-cell suppression.
+- **Fast by Default:** Packed variable-length sequences (`flex_attention` / `cu_seqlens`, zero
+  padding waste), FP32 master weights + `bf16` activation autocast, native `torchrun` DDP, and
+  an isolated `apollo.bridge.prognos` estimator bridge.
 
-Create a new Python virtual environment
-```console
-python -m venv venv;
-source venv/bin/activate;
+## Quick Example
+
+```python
+import apollo
+
+# 1. Ingest OMOP CDM (or MEDS via apollo.ingest_meds) into zero-copy TimelineStore v2
+store = apollo.ingest_omop("data/omop.duckdb", out_dir="stores/my_store")
+
+# 2. Pretrain Unified Architecture v3 (continuous-time generative + competing-risk survival)
+ckpt = apollo.pretrain(
+    store,
+    recipe=apollo.recipes.UnifiedV3(size="100m"),
+    pretrain_spec=apollo.PretrainSpec(max_seq_len=4096, pack_tokens=32768),
+    out_dir="runs/v3_100m",
+)
+
+# 3. Adapt on OMOP competing-risk or MEDS binary cohorts
+task = apollo.TaskCohort.from_omop_table(
+    "data/omop.duckdb",
+    store,
+    target_cohort_id=1,
+    outcome_cohort_id=2,
+    tar_end_days=1825,
+    task_type="competing_risk",
+)
+res = apollo.adapt(
+    ckpt,
+    store,
+    task,
+    adapt_spec=apollo.AdaptSpec(
+        task_type="competing_risk",
+        mode="both",
+        readout="ep",
+        ep_use_x0=True,
+        surv_edge_spacing="geometric",
+        recalibrate_baseline_hazard=True,
+        calibrated_early_stop=True,
+        l2_sp=0.1,
+        ema_decay=0.995,
+    ),
+    out_dir="runs/eval/outcome",
+)
 ```
 
-Install the packages in requirements.txt
-```console
-pip install -r requirements.txt
+## CLI Quick Reference
+
+```bash
+apollo ingest-omop --db-path omop.duckdb --out-dir stores/site_a
+apollo pretrain --store-dir stores/site_a --out-dir runs/v3 --recipe unified_v3 --size 100m --max-seq-len 4096
+apollo adapt --ckpt-dir runs/v3/best --store-dir stores/site_a --omop-db omop.duckdb \
+  --target-cohort-id 1 --outcome-cohort-id 2 --task-type competing_risk --tar-end-days 1825 \
+  --ep-use-x0 --surv-edge-spacing geometric --recalibrate-baseline-hazard \
+  --calibrated-early-stop --l2-sp 0.1 --ema-decay 0.995 --out-dir runs/eval
+apollo benchmark --store-dir stores/site_a --omop-db omop.duckdb \
+  --target-cohort-id 1 --outcome-cohort-id 2 --recipes unified_v3,unified_v2,motor,clmbr_t \
+  --out-dir runs/shootout
 ```
 
-### Simulate CDM data
+## Air-Gapped GPU Docker (Blackwell `sm_120` + Ada `sm_89`)
 
-In real-world applications, the CDM data can be retrieved from a database using the [GeneralPretrainedModelTools R package](https://github.com/OHDSI/GeneralPretrainedModelTools). 
-For testing purposes, we can simulate CDM data using a built-in simulator:
+```bash
+docker build -f docker/Dockerfile.airgapped -t apollo-v2:latest .
+docker run --rm --gpus all --network none --ipc=host apollo-v2:latest pytest -q tests/gpu/
+```
 
-1. Edit simulator.ini so the `root_folder` argument points to a folder on the local file system.
+## Development
 
-2. Run:
-
-    ```python
-	PYTHONPATH=./: python simulating/simulator.py simulator.ini
-	```
-   
-By default, the simulation script will generate pretraining data in a subfolder called 'pretraining'. 
-
-
-In addition, data will be generated for a patient-level prediction task, where patient data up to an index date is used to predict whether a patient will have a certain condition in the prediction window (default = 365 days) after the index date.
-Training data, for fine-tuning the pretrained model, will be generated in a subfolder called 'train'.
-Test data, for evaluating the fine-tuned model, will be generated in a subfolder called 'test'. 
-In both 'train' and 'test' folders, subfolders will be generated for a subset of simulated concept IDs with labels indicating whether the concept was observed in the prediction window.
-
-### Procesing CDM data for CEHR-BERT pre-training
-
-1. Edit cdm_processor.ini to point to folders on the local file system, e.g. the 'pretraining' folder generated by the simulation script.
-
-2. Run:
-
-    ```python
-	PYTHONPATH=./: python cdm_processing/cdm_processor.py cdm_processor.ini
-	```
-
-### Pre-train model
-
-1. Edit model_trainer.ini to point to folder on the local file system, e.g. the 'patient_sequence' folder generated by the CDM processing script.
-
-2. Run:
-
-    ```python
-	PYTHONPATH=./: python training/train_model.py model_trainer.ini
-	```
-   
-On macOS, you may need to set the environment variable `PYTORCH_ENABLE_MPS_FALLBACK=1` to avoid an error.
-
-## License
-
-Apollo is licensed under Apache License 2.0.
-
-## Development status
-
-Under development. Do not use.
+```bash
+uv sync --group dev
+uv run ruff format --check src tests
+uv run ruff check src tests
+uv run ty check
+uv run lint-imports
+uv run pytest
+```

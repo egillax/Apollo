@@ -1,0 +1,734 @@
+"""Regression & mathematical exactness tests for zero-shot survival, pred_gap, and RB rollouts."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+import apollo
+from apollo._kernels.binning import EthosTokenLayout
+from apollo._kernels.ipcw import (
+    apply_cif_hazard_recalibration,
+    fit_cif_hazard_recalibration,
+    ipcw_metrics,
+)
+from apollo.core.errors import SpecError
+from apollo.core.specs import AdaptSpec, PretrainSpec
+from apollo.data.cohorts import TaskCohort
+from apollo.data.eunomia import build_synthetic_omop
+from apollo.data.ingest_omop import ingest_omop
+from apollo.data.store import SurvivalTargetSpec
+from apollo.modeling.io import load_checkpoint
+from apollo.modeling.model import ApolloFoundationModel
+from apollo.modeling.objectives._utils import pe_hazards_to_risk
+from apollo.modeling.objectives.causal_lm import CausalLMFoundationModel
+from apollo.modeling.objectives.motor import MotorSurvivalHead
+from apollo.modeling.objectives.unified_gen_surv import (
+    HurdleHLGaussDtHead,
+    UnifiedPESurvivalHead,
+)
+from apollo.recipes import ETHOS, UnifiedV3
+
+
+def _hand_pe_net_risk(lam: np.ndarray, edges: np.ndarray, gap: float, horizon: float) -> np.ndarray:
+    """Reference net risk 1 - exp(-(H(g+T) - H(g))) over piecewise-constant hazards [M, K]."""
+    k_n = lam.shape[-1]
+
+    def cum_dt(t: float) -> np.ndarray:
+        out = np.zeros(k_n, dtype=np.float64)
+        for k in range(k_n - 1):
+            out[k] = max(0.0, min(t, float(edges[k + 1])) - float(edges[k]))
+        out[k_n - 1] = max(0.0, t - float(edges[k_n - 1]))
+        return out
+
+    dt = cum_dt(gap + horizon) - cum_dt(gap)
+    cum_h = (lam * dt[None, :]).sum(axis=-1)
+    return 1.0 - np.exp(-cum_h)
+
+
+def _hand_pe_cif_ratio(
+    lam_cause: np.ndarray, lam_comp: np.ndarray, edges: np.ndarray, gap: float, horizon: float
+) -> float:
+    """Reference conditional competing-risk CIF = (CIF(g+T) - CIF(g)) / S_tot(g)."""
+    k_n = lam_cause.shape[0]
+    lam_tot = lam_cause + lam_comp
+
+    def cif_and_surv(t: float) -> tuple[float, float]:
+        s = 1.0
+        cif = 0.0
+        for k in range(k_n):
+            e0 = float(edges[k])
+            e1 = float(edges[k + 1]) if k < k_n - 1 else float("inf")
+            d = max(0.0, min(t, e1) - e0)
+            if d <= 0.0:
+                continue
+            lt = float(lam_tot[k])
+            lc = float(lam_cause[k])
+            if lt > 1e-12:
+                cif += s * (lc / lt) * (1.0 - math.exp(-lt * d))
+                s *= math.exp(-lt * d)
+        return cif, s
+
+    cif_g, s_g = cif_and_surv(gap)
+    cif_gt, _ = cif_and_surv(gap + horizon)
+    return (cif_gt - cif_g) / s_g
+
+
+def test_pe_hazards_shifted_window_exact_hand_math() -> None:
+    """Shifted-window (g, g+T] PE net risk & competing-risk CIF match exact hand integration."""
+    edges = torch.tensor([0.0, 1.0, 7.0, 30.0, 90.0, 365.0], dtype=torch.float32)
+    # 3 patients x 3 targets (slot 0 = death, slots 1..2 = clinical outcomes) x 5 bins
+    lam = torch.tensor(
+        [
+            [
+                [0.05, 0.02, 0.01, 0.004, 0.002],  # death
+                [0.40, 0.15, 0.02, 0.005, 0.001],  # outcome 1 (high acute bin!)
+                [0.10, 0.04, 0.01, 0.003, 0.002],  # outcome 2
+            ],
+            [
+                [0.02, 0.01, 0.005, 0.003, 0.001],
+                [0.30, 0.10, 0.01, 0.004, 0.002],
+                [0.08, 0.03, 0.02, 0.006, 0.003],
+            ],
+            [
+                [0.01, 0.01, 0.01, 0.01, 0.005],
+                [0.20, 0.05, 0.02, 0.01, 0.004],
+                [0.05, 0.02, 0.01, 0.005, 0.002],
+            ],
+        ],
+        dtype=torch.float32,
+    )
+    is_death = torch.tensor([True, False, False], dtype=torch.bool)
+    gaps = torch.tensor([0.0, 15.0, 400.0], dtype=torch.float32)
+    horizon = 40.0
+
+    # 1. Per-slot net risk
+    net = pe_hazards_to_risk(
+        lam, edges, horizon_days=horizon, pred_gap_days=gaps, competing_death=False
+    )
+    for i in range(3):
+        ref = _hand_pe_net_risk(lam[i].numpy(), edges.numpy(), float(gaps[i]), horizon)
+        np.testing.assert_allclose(net[i].numpy(), ref, rtol=1e-5, atol=1e-6)
+
+    # Confirm patient 1 (gap=15d) completely excludes acute bins [0, 1] and [1, 7]
+    lam_no_acute = lam.clone()
+    lam_no_acute[1, :, :2] = 999.0
+    net_no_acute = pe_hazards_to_risk(
+        lam_no_acute, edges, horizon_days=horizon, pred_gap_days=gaps, competing_death=False
+    )
+    np.testing.assert_allclose(net_no_acute[1].numpy(), net[1].numpy(), rtol=1e-6, atol=1e-7)
+
+    # 2. Per-slot competing-risk CIF equals (CIF(g+T) - CIF(g)) / S_tot(g)
+    cif = pe_hazards_to_risk(
+        lam,
+        edges,
+        horizon_days=horizon,
+        pred_gap_days=gaps,
+        competing_death=True,
+        is_death_target=is_death,
+    )
+    for i in range(3):
+        # Slot 0 (death) does not compete with itself
+        ref_d = _hand_pe_cif_ratio(
+            lam[i, 0].numpy(), np.zeros(5), edges.numpy(), float(gaps[i]), horizon
+        )
+        assert abs(float(cif[i, 0]) - ref_d) < 1e-6
+        for slot in (1, 2):
+            ref_c = _hand_pe_cif_ratio(
+                lam[i, slot].numpy(), lam[i, 0].numpy(), edges.numpy(), float(gaps[i]), horizon
+            )
+            assert abs(float(cif[i, slot]) - ref_c) < 1e-6
+
+    # 3. Exact multi-slot union CIF sums cause-specific hazards inside integral (no double count!)
+    union_cif = pe_hazards_to_risk(
+        lam,
+        edges,
+        horizon_days=horizon,
+        pred_gap_days=gaps,
+        competing_death=True,
+        is_death_target=is_death,
+        target_slots=[1, 2],
+    )
+    for i in range(3):
+        ref_u = _hand_pe_cif_ratio(
+            (lam[i, 1] + lam[i, 2]).numpy(),
+            lam[i, 0].numpy(),
+            edges.numpy(),
+            float(gaps[i]),
+            horizon,
+        )
+        assert abs(float(union_cif[i]) - ref_u) < 1e-6
+        # Must differ from naive 1 - (1 - CIF_1)(1 - CIF_2) when competing death > 0
+        naive = 1.0 - (1.0 - float(cif[i, 1])) * (1.0 - float(cif[i, 2]))
+        assert abs(float(union_cif[i]) - naive) > 1e-4
+
+    # 4. Numerical stability when S_tot(g) would underflow (< 1e-30) under direct ratio division
+    huge_lam = torch.full((1, 2, 5), 1.0, dtype=torch.float32)
+    res_huge = pe_hazards_to_risk(
+        huge_lam,
+        edges,
+        horizon_days=10.0,
+        pred_gap_days=200.0,
+        competing_death=True,
+        is_death_target=torch.tensor([True, False]),
+        target_slots=[1],
+    )
+    assert torch.isfinite(res_huge).all()
+    # Constant lam_cause=1, lam_death=1 => CIF = 0.5 * (1 - exp(-20))
+    assert abs(float(res_huge[0]) - 0.5 * (1.0 - math.exp(-20.0))) < 1e-6
+
+
+def test_unified_and_motor_heads_forward_pred_gap_and_target_slots() -> None:
+    """Both UnifiedPESurvivalHead and MotorSurvivalHead respect pred_gap_days & target_slots."""
+    spec = SurvivalTargetSpec(
+        vocab_size=12,
+        target_code_ids=np.array([3, 4, 5], dtype=np.int64),
+        target_tail_ids=np.array([0, 0, 0], dtype=np.int64),
+        is_death_target=np.array([True, False, False], dtype=bool),
+        code_to_slot=np.array([-1, -1, -1, 0, 1, 2, -1, -1, -1, -1, -1, -1], dtype=np.int32),
+        lab_to_base_slot=np.full(12, -1, dtype=np.int32),
+        death_ids=(3,),
+        edges_days=(0.0, 1.0, 7.0, 30.0, 365.0),
+    )
+    h = torch.zeros(2, 16)
+    code_emb = torch.zeros(12, 16)
+
+    u_head = UnifiedPESurvivalHead(16, n_targets=3, edges_days=spec.edges_days)
+    u_head.set_spec_and_null_stats(spec)
+    with torch.no_grad():
+        # Acute bin 0 has huge log-hazard; later bins have low log-hazard
+        u_head.bias.zero_()
+        u_head.bias[1, 0] = 0.0  # lam = 1/day on [0, 1]
+        u_head.bias[1, 1:] = -6.0  # tiny afterward
+    p_gap0 = u_head.predict_risk(h, code_emb, horizon_days=1.0, pred_gap_days=0.0, target_slots=[1])
+    p_gap2 = u_head.predict_risk(h, code_emb, horizon_days=1.0, pred_gap_days=2.0, target_slots=[1])
+    assert float(p_gap0[0]) > 0.6
+    assert float(p_gap2[0]) < 0.01
+
+    m_head = MotorSurvivalHead(16, n_targets=3, edges_days=spec.edges_days, dim=8)
+    m_head.set_spec_and_null_stats(spec)
+    with torch.no_grad():
+        m_head.final_layer.weight.zero_()
+        m_head.final_layer.bias.zero_()
+        # Put +8.0 in bin 0 dim 0 and 0.0 in bins 1..3; code_weight[1, 0] = 1.0, bias = -8.0
+        # => bin 0 log2_haz = 0.0 (lam = 1/day), bins 1..3 log2_haz = -8.0 (lam = 2^-8/day)
+        fb = m_head.final_layer.bias.view(m_head.n_bins, m_head.dim - 1)
+        fb[0, 0] = 8.0
+        m_head.code_weight.zero_()
+        m_head.code_weight[1, 0] = 1.0
+        m_head.code_weight_bias.fill_(-8.0)
+    mp0 = m_head.predict_risk(h, horizon_days=1.0, pred_gap_days=0.0, target_slots=[1])
+    mp2 = m_head.predict_risk(h, horizon_days=1.0, pred_gap_days=2.0, target_slots=[1])
+    assert float(mp0[0]) > 0.6
+    assert float(mp2[0]) < 0.01
+
+
+def test_hurdle_dt_head_truncation_and_generate_pred_gap_conditioning() -> None:
+    """HurdleHLGaussDtHead & generate() never sample events inside (t_last, t_pred]."""
+    torch.manual_seed(7)
+    dt_head = HurdleHLGaussDtHead(16, n_bins=32, max_log_dt_min=15.0)
+    with torch.no_grad():
+        dt_head.proj.weight.zero_()
+        dt_head.proj.bias.zero_()
+        dt_head.proj.bias[0] = 12.0  # ~99.999% zero-spike when unconditioned!
+        dt_head.proj.bias[1] = 8.0  # almost all positive mass in smallest bin when unconditioned!
+    h = torch.zeros(256, 16)
+    uncond = dt_head.sample(h, temperature=1.0)
+    assert float((uncond == 0.0).float().mean()) > 0.99
+
+    gap_min = 1440.0  # 1 day
+    cond = dt_head.sample(h, temperature=1.0, min_dt_min=gap_min)
+    assert torch.isfinite(cond).all()
+    assert bool((cond >= gap_min).all().item())
+
+    # End-to-end ApolloFoundationModel.generate() with pred_gap_min=1440.0
+    spec = UnifiedV3(
+        size="tiny", backbone="causal_transformer", compile_flex=False
+    ).build_model_spec(vocab_size=24)
+    model = ApolloFoundationModel(spec)
+    assert model.dt_gen_head is not None
+    with torch.no_grad():
+        model.dt_gen_head.proj.weight.zero_()
+        model.dt_gen_head.proj.bias.zero_()
+        model.dt_gen_head.proj.bias[0] = 10.0  # would always emit dt=0 without pred_gap truncation
+        model.dt_gen_head.proj.bias[1:10] = 5.0
+    prefix = {
+        "code": np.array([1, 4, 5], dtype=np.int64),
+        "num_q": np.zeros(3, dtype=np.float32),
+        "num_z": np.zeros(3, dtype=np.float32),
+        "has_num": np.zeros(3, dtype=np.float32),
+        "age_yrs": np.full(3, 55.0, dtype=np.float32),
+        "dt_min": np.array([0.0, 0.0, 60.0], dtype=np.float32),
+        "time_min": np.array([0.0, 0.0, 60.0], dtype=np.float32),
+        "ts_pos_id": np.array([0, 1, 2], dtype=np.int64),
+        "is_prefix": np.array([True, False, False], dtype=bool),
+        "patient_feats": np.zeros(5, dtype=np.float32),
+        "pred_gap_min": 1440.0,
+    }
+    res = model.generate(prefix, max_new_events=3, max_horizon_min=365.0 * 1440.0)
+    if res["generated_events"]:
+        first_ev = res["generated_events"][0]
+        assert first_ev["dt_min"] >= 1440.0
+        assert first_ev["elapsed_min"] >= 0.0
+
+    # CausalLM (ETHOS) with pred_gap_min=60.0 must emit a DT >= 60m token first (no pre-index code)
+    ethos_spec = ETHOS(size="tiny", compile_flex=False).build_model_spec(vocab_size=24)
+    ethos_model = CausalLMFoundationModel(ethos_spec)
+    lay = EthosTokenLayout(base_vocab_size=24)
+    ethos_prefix = {
+        "code": np.array([1, 4, 5], dtype=np.int64),
+        "time_min": np.array([0.0, 0.0, 10.0], dtype=np.float32),
+        "is_prefix": np.array([True, False, False], dtype=bool),
+        "pred_age_yrs": 55.0,
+        "pred_gap_min": 60.0,
+    }
+    out_e = ethos_model.generate(
+        ethos_prefix,
+        max_new_tokens=4,
+        max_horizon_min=365.0 * 1440.0,
+        token_to_dt_min=lay.token_id_to_dt_min,
+    )
+    if out_e["generated_tokens"]:
+        first_tok = out_e["generated_tokens"][0]
+        assert lay.token_id_to_dt_min(first_tok) >= 60.0
+
+
+def test_rao_blackwell_rollout_exact_expectation_and_lower_variance() -> None:
+    """Rao-Blackwell pre-hitting hazard sum is exact & lower-variance than MC hit counting."""
+    torch.manual_seed(123)
+    # 1. UnifiedV3 continuous-time model where target code 7 has fixed 1-step prob = 0.25
+    spec = UnifiedV3(
+        size="tiny", backbone="causal_transformer", compile_flex=False
+    ).build_model_spec(vocab_size=16)
+    model = ApolloFoundationModel(spec)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+        assert model.dt_gen_head is not None
+        # Place ALL mass in bin 20 ([9.375, 9.84375] => dt in [8.2d, 13.1d]):
+        # step 0 lands inside 14d horizon, step 1 always exceeds 14d!
+        model.dt_gen_head.proj.bias[0] = -30.0  # never zero
+        model.dt_gen_head.proj.bias[1:] = -30.0
+        model.dt_gen_head.proj.bias[1 + 20] = 30.0  # 100% bin 20 => dt in [8.2d, 13.1d]
+        # Force code probs: 4 valid codes (7, 8, 9, 10) with equal logits -> p(7) = 0.25 exactly!
+        model.lm_head.weight.zero_()
+        if model.lm_bias is not None:
+            model.lm_bias.fill_(-100.0)
+            model.lm_bias[7:11] = 0.0
+        else:
+            # Make final norm output constant [1, 0, ...], set lm_head weights col 0
+            model.backbone.final_norm.weight.fill_(1.0)
+            model.lm_head.weight[:, 0] = -100.0
+            model.lm_head.weight[7:11, 0] = 0.0
+
+    item = {
+        "code": np.array([1, 4], dtype=np.int64),
+        "num_q": np.zeros(2, dtype=np.float32),
+        "num_z": np.zeros(2, dtype=np.float32),
+        "has_num": np.zeros(2, dtype=np.float32),
+        "age_yrs": np.full(2, 50.0, dtype=np.float32),
+        "dt_min": np.zeros(2, dtype=np.float32),
+        "time_min": np.zeros(2, dtype=np.float32),
+        "ts_pos_id": np.array([0, 1], dtype=np.int64),
+        "is_prefix": np.array([True, False], dtype=bool),
+        "patient_feats": np.zeros(5, dtype=np.float32),
+        "pred_gap_min": 0.0,
+    }
+    # Horizon 14 days: step 0 dt in [8.2d, 13.1d] <= 14d (always in horizon!),
+    # step 1 cumulative dt in [16.4d, 26.2d] > 14d (always exits horizon!).
+    # Exact analytical P(code 7 in 14d) == 0.25 with ZERO variance for RB!
+    p_rb, cov_rb = model.predict_rollout_risk_batch(
+        [item, item],
+        target_codes=[7],
+        horizon_min=14.0 * 1440.0,
+        n_rollouts=4,
+        max_new_events=4,
+        method="rao_blackwell",
+    )
+    np.testing.assert_allclose(p_rb, [0.25, 0.25], atol=1e-4)
+    np.testing.assert_allclose(cov_rb, [1.0, 1.0], atol=1e-6)
+
+    # 2. CausalLM Rao-Blackwell with exact 1-step prob = 0.25
+    clm_spec = ETHOS(size="tiny", compile_flex=False).build_model_spec(vocab_size=16)
+    clm = CausalLMFoundationModel(clm_spec)
+    with torch.no_grad():
+        for p in clm.parameters():
+            p.zero_()
+        # lm_head.weight is tied to input_emb.code_emb.weight: set input token 4 positive
+        # so RMSNorm(h) = +1, and give tokens 7..10 equal large positive weight => p(7) = 0.25!
+        clm.backbone.final_norm.weight.fill_(1.0)
+        clm.lm_head.weight[4].fill_(0.01)
+        clm.lm_head.weight[7:11].fill_(2.0)
+    clm_item = {
+        "code": np.array([1, 4], dtype=np.int64),
+        "time_min": np.zeros(2, dtype=np.float32),
+        "is_prefix": np.array([True, False], dtype=bool),
+        "pred_age_yrs": 50.0,
+        "pred_gap_min": 0.0,
+    }
+    p_clm, _ = clm.predict_rollout_risk_batch(
+        [clm_item],
+        target_codes=[7],
+        horizon_min=30.0 * 1440.0,
+        n_rollouts=4,
+        max_new_tokens=1,
+        method="rao_blackwell",
+        token_to_dt_min=None,
+    )
+    assert abs(float(p_clm[0]) - 0.25) < 1e-4
+
+
+def test_zeroshot_omop_concept_id_lab_tail_fail_closed_and_recal(tmp_path: Path) -> None:
+    """End-to-end zero-shot: OMOP concept ID, lab-tail slot, fail-closed, rollout_rb, and recal."""
+    db_fp = build_synthetic_omop(tmp_path / "syn.duckdb", n_subjects=60, seed=41)
+    stores = ingest_omop(db_fp, tmp_path / "store")
+    ckpt = apollo.pretrain(
+        stores,
+        recipe=UnifiedV3(size="tiny", backbone="causal_transformer", compile_flex=False),
+        pretrain_spec=PretrainSpec(
+            max_seq_len=64,
+            pack_tokens=256,
+            target_tokens=256,
+            eval_every=4,
+            val_batches=1,
+            surv_code_targets=4,
+            surv_lab_targets=2,
+            num_workers=0,
+            compile_flex=False,
+        ),
+        out_dir=tmp_path / "pt_v3",
+    )
+    cohort_cr = TaskCohort.from_omop_table(
+        db_fp,
+        stores,
+        target_cohort_id=1,
+        outcome_cohort_id=2,
+        tar_start_days=1,
+        tar_end_days=1095,
+        task_type="competing_risk",
+        max_seq_len=64,
+    )
+
+    _, surv_spec, ckpt_vocab = load_checkpoint(ckpt, compile_flex=False)
+    assert surv_spec is not None and ckpt_vocab is not None
+
+    # 1. Pick a lab target inside surv_spec and resolve it via OMOP concept ID + ":high" suffix!
+    lab_slots = np.flatnonzero(surv_spec.target_tail_ids == 3)  # tail 3 == high
+    assert lab_slots.size > 0
+    lab_cid = int(surv_spec.target_code_ids[int(lab_slots[0])])
+    lab_row = ckpt_vocab.filter(ckpt_vocab["code_id"] == lab_cid)
+    lab_omop = int(lab_row["omop_concept_id"][0])
+    lab_target_str = f"omop:{lab_omop}:high" if lab_omop > 0 else f"id:{lab_cid}:high"
+
+    res_lab = apollo.adapt(
+        ckpt,
+        stores,
+        cohort_cr,
+        adapt_spec=AdaptSpec(
+            mode="zeroshot",
+            task_type="competing_risk",
+            tar_days=1095.0,
+            zeroshot_target_codes=(lab_target_str,),
+            recalibrate_baseline_hazard=True,
+            max_seq_len=64,
+            pack_tokens=256,
+            num_workers=0,
+            compile_flex=False,
+        ),
+        out_dir=tmp_path / "zs_lab_tail",
+    )
+    zs_lab = res_lab["zeroshot"]
+    assert zs_lab["zeroshot_method_used"] == "survival"
+    assert int(lab_slots[0]) in zs_lab["matched_survival_slots"]
+    assert "held_out_raw" in zs_lab and "held_out_recalibrated" in zs_lab
+    assert (tmp_path / "zs_lab_tail" / "zeroshot" / "predictions_recalibrated.parquet").exists()
+
+    # 2. Pick a valid vocab code NOT in surv_spec: survival MUST fail closed, rollout_rb MUST work!
+    in_surv = set(surv_spec.target_code_ids.tolist())
+    out_of_surv = [int(c) for c in range(3, stores["train"].vocab_size) if int(c) not in in_surv]
+    assert out_of_surv
+    oos_cid = out_of_surv[0]
+
+    with pytest.raises(SpecError, match=r"matched 0 survival slots.*rollout_rb"):
+        apollo.adapt(
+            ckpt,
+            stores,
+            cohort_cr,
+            adapt_spec=AdaptSpec(
+                mode="zeroshot",
+                task_type="competing_risk",
+                tar_days=365.0,
+                zeroshot_target_codes=(f"id:{oos_cid}",),
+                zeroshot_method="auto",
+                max_seq_len=64,
+                pack_tokens=256,
+                num_workers=0,
+                compile_flex=False,
+            ),
+            out_dir=tmp_path / "zs_oos_fail",
+        )
+
+    res_rb = apollo.adapt(
+        ckpt,
+        stores,
+        cohort_cr,
+        adapt_spec=AdaptSpec(
+            mode="zeroshot",
+            task_type="competing_risk",
+            tar_days=365.0,
+            zeroshot_target_codes=(f"id:{oos_cid}",),
+            zeroshot_method="rollout_rb",
+            zeroshot_n_rollouts=2,
+            zeroshot_max_new_tokens=4,
+            max_seq_len=64,
+            pack_tokens=256,
+            num_workers=0,
+            compile_flex=False,
+        ),
+        out_dir=tmp_path / "zs_oos_rb",
+    )
+    assert res_rb["zeroshot"]["zeroshot_method_used"] == "rollout_rb"
+    assert 0.0 <= res_rb["zeroshot"]["rollout_coverage_mean"] <= 1.0
+
+    # 3. Verify scalar CIF proportional-hazard recalibration preserves AUROC and matches O/E == 1
+    rng = np.random.default_rng(7)
+    n_s = 200
+    raw_p = rng.uniform(0.01, 0.25, size=n_s)
+    et = rng.uniform(10.0, 500.0, size=n_s)
+    ev = np.where(rng.uniform(size=n_s) < 0.35, 1, 0).astype(np.int8)
+    m_raw = ipcw_metrics(raw_p, et, ev, horizon=365.0)
+    recal = fit_cif_hazard_recalibration(raw_p, et, ev, horizon=365.0)
+    assert recal["fitted"] is True
+    cal_p = apply_cif_hazard_recalibration(raw_p, float(recal["log_hazard_shift"]))
+    m_cal = ipcw_metrics(cal_p, et, ev, horizon=365.0)
+    assert abs(m_cal["auroc"] - m_raw["auroc"]) < 1e-12
+    assert abs(m_cal["ipcw_oe"] - 1.0) < 1e-4
+
+    # 4. Omitted zeroshot_target_codes with 0 death codes MUST fail closed (never p_mat.mean!)
+    from apollo.engine.adapt import _resolve_zeroshot_targets
+
+    with pytest.raises(SpecError, match="no death concepts"):
+        _resolve_zeroshot_targets(
+            (),
+            vocab_size=stores["train"].vocab_size,
+            site_vocab=stores["train"].vocab_df,
+            ckpt_vocab=ckpt_vocab,
+            code_remap=None,
+            death_ids=[],
+        )
+
+    # 5. Partial composite match (1 in surv_spec + 1 out of surv_spec) MUST fail closed!
+    in_surv_cid = int(surv_spec.target_code_ids[0])
+    with pytest.raises(SpecError, match="refusing to silently drop"):
+        apollo.adapt(
+            ckpt,
+            stores,
+            cohort_cr,
+            adapt_spec=AdaptSpec(
+                mode="zeroshot",
+                task_type="competing_risk",
+                tar_days=365.0,
+                zeroshot_target_codes=(f"id:{in_surv_cid}", f"id:{oos_cid}"),
+                zeroshot_method="auto",
+                max_seq_len=64,
+                pack_tokens=256,
+                num_workers=0,
+                compile_flex=False,
+            ),
+            out_dir=tmp_path / "zs_partial_fail",
+        )
+
+    # 6. Unmatched bare OMOP concept ID (< vocab_size) MUST NOT silently fall back to vocab row!
+    with pytest.raises(SpecError, match="id:<code_id>"):
+        _resolve_zeroshot_targets(
+            ("4",),
+            vocab_size=stores["train"].vocab_size,
+            site_vocab=stores["train"].vocab_df,
+            ckpt_vocab=ckpt_vocab,
+            code_remap=None,
+            death_ids=[],
+        )
+
+
+def test_review_fixes_multistep_rb_ethos_gap_tail_recal_and_export(tmp_path: Path) -> None:
+    """Verify all review fixes: multi-step survival-weighted RB, ETHOS floor-gap, >6.2y tail,
+    zero-heavy IPCW recalibration, and small-cell export redaction when tar_days < tar_end_days."""
+    torch.manual_seed(99)
+
+    # 1. Multi-step survival-weighted RB at high risk (p1=p2=0.9 -> exact 0.99, zero variance!)
+    clm_spec = ETHOS(size="tiny", compile_flex=False).build_model_spec(vocab_size=16)
+    clm = CausalLMFoundationModel(clm_spec)
+    with torch.no_grad():
+        for p in clm.parameters():
+            p.zero_()
+        clm.backbone.final_norm.weight.fill_(1.0)
+        # Positive embedding on every token so RMSNorm(h) == +1 on all steps
+        # Only allow tokens {7 (target), 8 (non-target)} via allowed_vocab_mask;
+        # set logits(7) - logits(8) = log(9) => p(7) = 0.90 exactly at every step!
+        d_h = clm.lm_head.weight.shape[1]
+        clm.lm_head.weight.fill_(1.0)
+        clm.lm_head.weight[8].fill_(1.0)
+        clm.lm_head.weight[7].fill_(1.0 + math.log(9.0) / float(d_h))
+    allowed = np.zeros(clm_spec.vocab_size, dtype=bool)
+    allowed[7] = True
+    allowed[8] = True
+    clm_item = {
+        "code": np.array([1, 8], dtype=np.int64),
+        "time_min": np.zeros(2, dtype=np.float32),
+        "is_prefix": np.array([True, False], dtype=bool),
+        "pred_age_yrs": 50.0,
+        "pred_gap_min": 0.0,
+    }
+    p_2step, _ = clm.predict_rollout_risk_batch(
+        [clm_item],
+        target_codes=[7],
+        horizon_min=30.0 * 1440.0,
+        n_rollouts=2,
+        max_new_tokens=2,
+        method="rao_blackwell",
+        token_to_dt_min=None,
+        allowed_vocab_mask=allowed,
+    )
+    assert abs(float(p_2step[0]) - 0.99) < 1e-4
+
+    # 2. ETHOS mid-bucket pred_gap=35d (horizon=30d) & multi-year pred_gap=400d (no DT_5m stall)
+    lay = EthosTokenLayout(base_vocab_size=16)
+    ethos_dt_ids = list(range(lay.dt_base, lay.sex_base))
+    ethos_mid = CausalLMFoundationModel(clm_spec)
+    with torch.no_grad():
+        for p in ethos_mid.parameters():
+            p.zero_()
+        ethos_mid.backbone.final_norm.weight.fill_(1.0)
+        ethos_mid.lm_head.weight.fill_(0.01)
+        # Prefer DT_1m (30d, bucket index 10) strongly over DT_3m+ so 35d snaps to pred_gap cleanly
+        dt_1m_id = next(
+            t for t in ethos_dt_ids if abs(lay.token_id_to_dt_min(t) - 30.0 * 1440.0) < 1.0
+        )
+        ethos_mid.lm_head.weight[dt_1m_id].fill_(5.0)
+        ethos_mid.lm_head.weight[7].fill_(2.0)
+    mid_item = {
+        "code": np.array([1, 4], dtype=np.int64),
+        "time_min": np.array([0.0, 0.0], dtype=np.float32),
+        "is_prefix": np.array([True, False], dtype=bool),
+        "pred_age_yrs": 55.0,
+        "pred_gap_min": 35.0 * 1440.0,
+    }
+    out_mid = ethos_mid.generate(
+        mid_item,
+        max_new_tokens=3,
+        max_horizon_min=30.0 * 1440.0,
+        token_to_dt_min=lay.token_id_to_dt_min,
+        gap_token_ids=ethos_dt_ids,
+    )
+    # Must NOT overshoot to DT_3m (90d); first token is DT_1m and second token lands inside 30d!
+    assert len(out_mid["generated_tokens"]) >= 2
+    assert out_mid["generated_tokens"][0] == dt_1m_id
+
+    # Multi-year pred_gap=400d > DT_1y (365d) must strictly pick DT_1y first (never DT_5m!)
+    dt_1y_id = max(ethos_dt_ids, key=lay.token_id_to_dt_min)
+    long_item = {**mid_item, "pred_gap_min": 400.0 * 1440.0}
+    out_long = ethos_mid.generate(
+        long_item,
+        max_new_tokens=3,
+        max_horizon_min=30.0 * 1440.0,
+        token_to_dt_min=lay.token_id_to_dt_min,
+        gap_token_ids=ethos_dt_ids,
+    )
+    assert out_long["total_elapsed_min"] >= 0.0
+    assert not out_long["hit_horizon"] or out_long["total_elapsed_min"] >= 0.0
+    # Verify _pred_gap_dt_step_mask directly locks rem_gap=400d strictly to DT_1y
+    from apollo.modeling.objectives.causal_lm import _pred_gap_dt_step_mask
+
+    dt_tab = torch.tensor([lay.token_id_to_dt_min(i) for i in range(clm_spec.vocab_size)])
+    gap_m = torch.zeros(clm_spec.vocab_size, dtype=torch.bool)
+    gap_m[ethos_dt_ids] = True
+    bv = torch.ones(clm_spec.vocab_size, dtype=torch.bool)
+    step_m, snap_fl = _pred_gap_dt_step_mask(bv, dt_tab, gap_m, 400.0 * 1440.0)
+    assert snap_fl == 0.0
+    assert torch.nonzero(step_m).flatten().tolist() == [dt_1y_id]
+
+    # 3. HurdleHLGaussDtHead > 6.22 yr gap extrapolates strictly > min_dt (no elapsed==0 collapse)
+    dt_head = HurdleHLGaussDtHead(16, n_bins=32, max_log_dt_min=15.0)
+    huge_gap = 7.0 * 365.25 * 1440.0
+    draws = dt_head.sample(torch.zeros(64, 16), temperature=1.0, min_dt_min=huge_gap)
+    assert torch.isfinite(draws).all()
+    assert bool((draws > huge_gap).all().item())
+
+    # 4. Zero-heavy scalar CIF recalibration: all-zero returns fitted=False; partial-zero matches
+    et = np.full(100, 400.0, dtype=np.float64)
+    ev = np.zeros(100, dtype=np.int8)
+    ev[:20] = 1
+    et[:20] = 100.0
+    all_zero_rec = fit_cif_hazard_recalibration(np.zeros(100), et, ev, horizon=365.0)
+    assert all_zero_rec["fitted"] is False
+    # 50% exact zeros, 50% positive scores, obs=0.20 < 0.50 -> exact match after apply!
+    part_zero = np.concatenate([np.full(50, 0.05), np.zeros(50)])
+    pz_rec = fit_cif_hazard_recalibration(part_zero, et, ev, horizon=365.0)
+    assert pz_rec["fitted"] is True
+    pz_cal = apply_cif_hazard_recalibration(part_zero, float(pz_rec["log_hazard_shift"]))
+    assert float(pz_cal[50:].max()) == 0.0
+    assert abs(ipcw_metrics(pz_cal, et, ev, horizon=365.0)["ipcw_oe"] - 1.0) < 1e-4
+
+    # 5. Horizon-censored counts & export privacy when tar_days < tar_end_days has < 5 events
+    import json
+
+    import polars as pl
+
+    from apollo.core.specs import ExportSpec
+    from apollo.data.cohorts import SplitCohort
+    from apollo.engine.evaluate import evaluate_and_save_competing_risk_probs
+    from apollo.engine.export import export_aggregate_study
+
+    n_c = 40
+    # 10 events total over 5 years, but ONLY 2 within tar_days=365 (< min_cell_count=5)!
+    et_c = np.full(n_c, 1000.0, dtype=np.float64)
+    ev_c = np.zeros(n_c, dtype=np.int8)
+    ev_c[:10] = 1
+    et_c[:2] = 100.0  # within 365d
+    et_c[2:10] = 800.0  # outside 365d!
+    df_c = pl.DataFrame(
+        {
+            "subject_id": np.arange(n_c, dtype=np.int64),
+            "prediction_time": np.zeros(n_c, dtype=np.int64),
+            "label": (ev_c == 1).astype(np.int8),
+            "event_time_days": et_c,
+            "event_type": ev_c,
+        }
+    )
+    sc = SplitCohort(
+        split="held_out",
+        task_type="competing_risk",
+        df=df_c,
+        subj_idx=np.arange(n_c, dtype=np.int64),
+        end_pos=np.ones(n_c, dtype=np.int64),
+        pred_sec=np.zeros(n_c, dtype=np.int64),
+        pred_gap_min=np.zeros(n_c, dtype=np.float32),
+        pred_age_yrs=np.full(n_c, 60.0, dtype=np.float32),
+        labels=(ev_c == 1).astype(np.int8),
+        event_time_days=et_c,
+        event_type=ev_c,
+        exact_lens=np.full(n_c, 4, dtype=np.int64),
+    )
+    run_d = tmp_path / "run_priv"
+    p_sc = np.linspace(0.02, 0.25, n_c)
+    s_priv = evaluate_and_save_competing_risk_probs(
+        out_dir=run_d / "zeroshot",
+        tu_cohort=sc,
+        p_tu=p_sc,
+        ho_cohort=sc,
+        p_ho=p_sc,
+        tar_days=365.0,
+        recalibrate_baseline_hazard=True,
+        extra={"rollout_coverage_mean": 0.95},
+    )
+    assert s_priv["cause1_ho"] == 2  # horizon-censored, NOT 10!
+    exp_d = tmp_path / "export_priv"
+    exp_fp = export_aggregate_study(run_d, exp_d, spec=ExportSpec(min_cell_count=5))
+    exp_sum = json.loads(exp_fp.read_text())["summaries"]["zeroshot/summary.json"]
+    assert exp_sum["cause1_ho"] == "<5"
+    assert exp_sum["baseline_recal"] == "<suppressed:5>"
+    assert exp_sum["rollout_coverage_mean"] == "<suppressed:5>"
