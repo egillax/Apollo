@@ -23,11 +23,12 @@ def compute_suffix_min_targets(
     crit_z_thresh: float = 2.5,
     low_q_thresh: float = 0.10,
     high_q_thresh: float = 0.90,
-) -> tuple[NDArray[np.float16], NDArray[np.float16]]:
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
     """Compute exact death- and observation-period-censored earliest time-to-event per anchor.
 
-    Uses ``np.float16(np.inf)`` as the exact IEEE-754 right-censored sentinel so long horizons
-    (such as MOTOR's 3650-day / 10-year window) can never collide with a finite sentinel value.
+    Uses ``np.float32(np.inf)`` as the exact IEEE-754 right-censored sentinel so long horizons
+    (such as MOTOR's 3650-day / 10-year window) retain sub-second precision without float16 ULP
+    rounding and can never collide with a finite sentinel value.
 
     Args:
         anc_t_sec: Strictly increasing anchor timestamps in epoch seconds, shape ``(K,)``.
@@ -47,15 +48,15 @@ def compute_suffix_min_targets(
         high_q_thresh: Quantile threshold for high tail (default ``0.90``).
 
     Returns:
-        Tuple ``(c_days_f16, next_dt_f16)`` with shapes ``(K,)`` and ``(K, M)``.
-        Uncensored events within ``min(t_cens_sec, h_max_days)`` carry ``next_dt_f16 <= c_days_f16``
-        (bitwise safe in float16); right-censored entries carry ``np.float16(np.inf)``.
+        Tuple ``(c_days_f32, next_dt_f32)`` with shapes ``(K,)`` and ``(K, M)``.
+        Uncensored events within ``min(t_cens_sec, h_max_days)`` carry ``next_dt_f32 <= c_days_f32``
+        (bitwise safe in float32); right-censored entries carry ``np.float32(np.inf)``.
     """
     k_anc = int(anc_t_sec.size)
     if k_anc == 0 or n_targets == 0:
         return (
-            np.zeros(0, dtype=np.float16),
-            np.zeros((0, n_targets), dtype=np.float16),
+            np.zeros(0, dtype=np.float32),
+            np.zeros((0, n_targets), dtype=np.float32),
         )
 
     if isinstance(t_cens_sec, np.ndarray):
@@ -67,8 +68,7 @@ def compute_suffix_min_targets(
         (t_cens_arr.astype(np.float64) - anc_t_sec.astype(np.float64)) / SEC_PER_DAY,
         1e-4,
         h_max_days,
-    )
-    c_days_f16 = c_days_f32.astype(np.float16)
+    ).astype(np.float32)
     max_t_cens = int(np.max(t_cens_arr))
 
     earliest = np.full((k_anc, n_targets), INF_SEC, dtype=np.int64)
@@ -114,13 +114,13 @@ def compute_suffix_min_targets(
         np.inf,
     )
     within = has_fut & (dt_f64 <= h_max_days)
-    # Bitwise-safe float16 clamp guarantees events occurring exactly at t_cens stay uncensored.
-    dt_obs_f16 = np.maximum(
+    # Bitwise-safe float32 clamp guarantees events occurring exactly at t_cens stay uncensored.
+    dt_obs_f32 = np.maximum(
         np.minimum(
-            np.clip(np.where(within, dt_f64, 0.0), 0.0, h_max_days).astype(np.float16),
-            c_days_f16[:, None],
+            np.clip(np.where(within, dt_f64, 0.0), 0.0, h_max_days).astype(np.float32),
+            c_days_f32[:, None],
         ),
-        np.float16(1e-4),
+        np.float32(1e-4),
     )
-    next_dt_f16 = np.where(within, dt_obs_f16, np.float16(np.inf)).astype(np.float16)
-    return c_days_f16, next_dt_f16
+    next_dt_f32 = np.where(within, dt_obs_f32, np.float32(np.inf)).astype(np.float32)
+    return c_days_f32, next_dt_f32

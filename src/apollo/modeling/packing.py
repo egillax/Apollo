@@ -38,8 +38,8 @@ class PackedBatch:
     pred_gap_min: torch.Tensor | None = None  # [B] float32
     pred_age_yrs: torch.Tensor | None = None  # [B] float32
     surv_anc_idx: torch.Tensor | None = None  # [S] long
-    surv_c_days: torch.Tensor | None = None  # [S] float16
-    surv_next_dt: torch.Tensor | None = None  # [S, M] float16
+    surv_c_days: torch.Tensor | None = None  # [S] float32
+    surv_next_dt: torch.Tensor | None = None  # [S, M] float32
     # Optional Delphi-2M exact age-in-days tensors
     age_days: torch.Tensor | None = None  # [1, T] float32
     # Optional EveryQuery conditional query batch tensors

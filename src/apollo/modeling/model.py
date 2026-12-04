@@ -14,6 +14,7 @@ from numpy.typing import NDArray
 
 from apollo.core.errors import SpecError
 from apollo.core.specs import BOS_ID, PAD_ID, UNK_ID, ModelSpec
+from apollo.data.builder import quantile_grid_probs
 from apollo.data.store import compute_causal_within_code_delta
 from apollo.modeling.backbones import build_backbone
 from apollo.modeling.backbones.causal_transformer import SwiGLU
@@ -29,6 +30,56 @@ from apollo.modeling.objectives.unified_gen_surv import (
     UnifiedPESurvivalHead,
 )
 from apollo.modeling.packing import PackedBatch, collate_packed
+
+
+def _z_to_quantile(
+    cid: int,
+    z_val: float,
+    numeric_stats: dict[int, tuple[float, float, NDArray[np.float64]]] | None,
+) -> float:
+    """Map sampled robust z-score ``z_val`` to empirical quantile ``q in [0, 1]``.
+
+    Uses the stored empirical quantile grid ``(median, iqr, q_grid)`` when available so skewed
+    measurements stay consistent with training quantiles; falls back to Gaussian ``Phi(1.349 z)``
+    only when empirical stats are absent.
+    """
+    if numeric_stats is not None:
+        st = numeric_stats.get(int(cid))
+        if st is not None:
+            med, iqr, q_grid = st
+            if q_grid.size >= 2 and math.isfinite(med) and math.isfinite(iqr) and iqr > 0.0:
+                raw_v = med + float(z_val) * iqr
+                probs = quantile_grid_probs("tail_refined" if q_grid.size == 33 else "uniform21")
+                if probs.size != q_grid.size:
+                    probs = np.linspace(0.0, 1.0, q_grid.size, dtype=np.float64)
+                return float(np.clip(np.interp(raw_v, q_grid, probs), 0.0, 1.0))
+    return 0.5 * (1.0 + math.erf((float(z_val) * 1.349) / math.sqrt(2.0)))
+
+
+def _empirical_tail_u_overrides(
+    cid: int,
+    *,
+    numeric_stats: dict[int, tuple[float, float, NDArray[np.float64]]] | None,
+    low_q_thresh: float,
+    high_q_thresh: float,
+) -> tuple[float | None, float | None]:
+    """Invert empirical ``q_grid`` at ``low_q_thresh`` / ``high_q_thresh`` into ``u = asinh(z)``."""
+    if numeric_stats is None:
+        return None, None
+    st = numeric_stats.get(int(cid))
+    if st is None:
+        return None, None
+    med, iqr, q_grid = st
+    if q_grid.size < 2 or not (math.isfinite(med) and math.isfinite(iqr) and iqr > 0.0):
+        return None, None
+    probs = quantile_grid_probs("tail_refined" if q_grid.size == 33 else "uniform21")
+    if probs.size != q_grid.size:
+        probs = np.linspace(0.0, 1.0, q_grid.size, dtype=np.float64)
+    raw_lo = float(np.interp(float(low_q_thresh), probs, q_grid))
+    raw_hi = float(np.interp(float(high_q_thresh), probs, q_grid))
+    u_lo = math.asinh((raw_lo - med) / iqr)
+    u_hi = math.asinh((raw_hi - med) / iqr)
+    return u_lo, u_hi
 
 
 class ApolloFoundationModel(nn.Module):
@@ -297,6 +348,7 @@ class ApolloFoundationModel(nn.Module):
         max_new_events: int = 32,
         max_horizon_min: float | None = None,
         has_num_stats: np.ndarray | None = None,
+        numeric_stats: dict[int, tuple[float, float, NDArray[np.float64]]] | None = None,
         death_ids: set[int] | list[int] | None = None,
         temp_dt: float = 1.0,
         temp_code: float = 1.0,
@@ -445,8 +497,7 @@ class ApolloFoundationModel(nn.Module):
                 h_val = h_code if self.spec.use_obj_num_v3 else h_last
                 _, z_t = self.val_head.sample(h_val, c_emb, temperature=temp_val)
                 z_val = float(z_t.item())
-                # IQR / sigma ~= 1.349 for normal robust z-score -> quantile mapping
-                q_val = 0.5 * (1.0 + math.erf((z_val * 1.349) / math.sqrt(2.0)))
+                q_val = _z_to_quantile(cid, z_val, numeric_stats)
                 hv_val = 1.0
             else:
                 z_val, q_val, hv_val = 0.0, 0.0, 0.0
@@ -502,6 +553,7 @@ class ApolloFoundationModel(nn.Module):
         max_new_events: int = 64,
         method: Literal["rao_blackwell", "mc"] = "rao_blackwell",
         has_num_stats: NDArray[np.bool_] | None = None,
+        numeric_stats: dict[int, tuple[float, float, NDArray[np.float64]]] | None = None,
         death_ids: set[int] | list[int] | None = None,
         allowed_vocab_mask: torch.Tensor | NDArray[np.bool_] | None = None,
         temp_dt: float = 1.0,
@@ -838,6 +890,12 @@ class ApolloFoundationModel(nn.Module):
                                         (probs.shape[0],), lab_cid, device=dev, dtype=torch.long
                                     )
                                 )
+                                lo_u_ov, hi_u_ov = _empirical_tail_u_overrides(
+                                    lab_cid,
+                                    numeric_stats=numeric_stats,
+                                    low_q_thresh=low_q_thresh,
+                                    high_q_thresh=high_q_thresh,
+                                )
                                 p_tail = self.val_head.tail_probability(
                                     h_val_rb,
                                     c_emb_rb,
@@ -846,6 +904,8 @@ class ApolloFoundationModel(nn.Module):
                                     crit_z_thresh=crit_z_thresh,
                                     low_q_thresh=low_q_thresh,
                                     high_q_thresh=high_q_thresh,
+                                    low_q_u_override=lo_u_ov,
+                                    high_q_u_override=hi_u_ov,
                                 )
                                 p_tail_by_lab[lab_cid] = p_tail
                                 p_step = p_step + probs[:, lab_cid] * p_tail
@@ -912,6 +972,12 @@ class ApolloFoundationModel(nn.Module):
                         for sub_k, c_i in rb_tail_locals:
                             idx_t = torch.tensor([sub_k], device=dev, dtype=torch.long)
                             c_emb_i = self.input_emb.code_emb(cids[idx_t])
+                            lo_u_ov, hi_u_ov = _empirical_tail_u_overrides(
+                                c_i,
+                                numeric_stats=numeric_stats,
+                                low_q_thresh=low_q_thresh,
+                                high_q_thresh=high_q_thresh,
+                            )
                             _, z_i = self.val_head.sample(
                                 h_val_src[idx_t],
                                 c_emb_i,
@@ -920,6 +986,8 @@ class ApolloFoundationModel(nn.Module):
                                 crit_z_thresh=crit_z_thresh,
                                 low_q_thresh=low_q_thresh,
                                 high_q_thresh=high_q_thresh,
+                                low_q_u_override=lo_u_ov,
+                                high_q_u_override=hi_u_ov,
                             )
                             z_by_sub[sub_k] = float(z_i.item())
 
@@ -934,7 +1002,7 @@ class ApolloFoundationModel(nn.Module):
                         age_v = float(age_sub_list[sub_k])
                         if sub_k in z_by_sub:
                             z_v = z_by_sub[sub_k]
-                            q_v = 0.5 * (1.0 + math.erf((z_v * 1.349) / math.sqrt(2.0)))
+                            q_v = _z_to_quantile(cid_i, z_v, numeric_stats)
                             hv_v = 1.0
                         else:
                             z_v, q_v, hv_v = 0.0, 0.0, 0.0
@@ -989,6 +1057,7 @@ class ApolloFoundationModel(nn.Module):
         max_new_events: int = 64,
         method: Literal["rao_blackwell", "mc"] = "rao_blackwell",
         has_num_stats: NDArray[np.bool_] | None = None,
+        numeric_stats: dict[int, tuple[float, float, NDArray[np.float64]]] | None = None,
         death_ids: set[int] | list[int] | None = None,
         allowed_vocab_mask: torch.Tensor | NDArray[np.bool_] | None = None,
         temp_dt: float = 1.0,
@@ -1008,6 +1077,7 @@ class ApolloFoundationModel(nn.Module):
             max_new_events=max_new_events,
             method=method,
             has_num_stats=has_num_stats,
+            numeric_stats=numeric_stats,
             death_ids=death_ids,
             allowed_vocab_mask=allowed_vocab_mask,
             temp_dt=temp_dt,

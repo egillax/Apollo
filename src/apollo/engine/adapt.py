@@ -648,6 +648,7 @@ def _predict_zeroshot_probs(
     target_is_death: bool,
     competing_death: bool,
     has_num_stats: NDArray[np.bool_] | None = None,
+    numeric_stats: dict[int, tuple[float, float, NDArray[np.float64]]] | None = None,
     allowed_vocab_mask: NDArray[np.bool_] | None = None,
 ) -> tuple[NDArray[np.float64], dict[str, Any]]:
     """Dispatch native zero-shot probability prediction (fail-closed, pred_gap-aware)."""
@@ -750,6 +751,7 @@ def _predict_zeroshot_probs(
             max_new_events=max(1, int(max_new_tokens)),
             method=roll_method,
             has_num_stats=has_num_stats,
+            numeric_stats=numeric_stats,
             death_ids=stop_ids,
             allowed_vocab_mask=allowed_vocab_mask,
             pack_tokens=pack_tokens,
@@ -1014,6 +1016,32 @@ def run_adapt(
         )
         use_competing_death = (spec.task_type == "competing_risk") and (not target_is_death)
         allowed_vocab = _build_allowed_vocab_mask(model, ckpt_vocab)
+        rollout_num_stats: dict[int, tuple[float, float, NDArray[np.float64]]] = {}
+        ckpt_ns_fp = Path(ckpt_dir) / "numeric_stats.parquet"
+        ns_df_src: pl.DataFrame | None = None
+        if ckpt_ns_fp.exists():
+            try:
+                ns_df_src = pl.read_parquet(ckpt_ns_fp)
+            except OSError:
+                ns_df_src = None
+        if ns_df_src is None and code_remap is None:
+            ns_df_src = stores["train"].numeric_stats_df
+        if (
+            ns_df_src is not None
+            and ns_df_src.height > 0
+            and {"code_id", "median", "iqr", "q_grid"}.issubset(ns_df_src.columns)
+        ):
+            ns_sorted = (
+                ns_df_src.sort("n", descending=True) if "n" in ns_df_src.columns else ns_df_src
+            )
+            for row in ns_sorted.iter_rows(named=True):
+                cid = int(row["code_id"])
+                if cid not in rollout_num_stats and row["q_grid"] is not None:
+                    rollout_num_stats[cid] = (
+                        float(row["median"]),
+                        float(row["iqr"]),
+                        np.asarray(row["q_grid"], dtype=np.float64),
+                    )
 
         p_tu, zs_meta_tu = _predict_zeroshot_probs(
             model,
@@ -1031,6 +1059,7 @@ def run_adapt(
             target_is_death=target_is_death,
             competing_death=use_competing_death,
             has_num_stats=ckpt_has_num,
+            numeric_stats=rollout_num_stats or None,
             allowed_vocab_mask=allowed_vocab,
         )
         p_ho, zs_meta_ho = _predict_zeroshot_probs(
@@ -1049,6 +1078,7 @@ def run_adapt(
             target_is_death=target_is_death,
             competing_death=use_competing_death,
             has_num_stats=ckpt_has_num,
+            numeric_stats=rollout_num_stats or None,
             allowed_vocab_mask=allowed_vocab,
         )
         extra_zs: dict[str, Any] = {
@@ -1183,16 +1213,18 @@ def run_adapt(
             return sel, t_opt, preds_sel, tu_log
         assert surv_tu_np is not None and surv_edges is not None
         nll_raw, c1_raw, _ = pe_competing_risk_nll_numpy(preds_tu, *surv_tu_np)
-        has_c2_tu = bool(np.any(surv_tu_np[2] == 2))
+        has_c1_tu = bool(np.any(surv_tu_np[2] == 1))
         if spec.calibrated_early_stop:
             d1, d2 = fit_baseline_hazard_recalibration(preds_tu, *surv_tu_np)
             lh_cal = apply_baseline_hazard_recalibration(preds_tu, d1, d2)
             nll_cal, c1_cal, _ = pe_competing_risk_nll_numpy(lh_cal, *surv_tu_np)
-            sel = nll_cal if has_c2_tu else c1_cal
+            # Select on Cause-1 PE-NLL whenever Cause-1 events exist so frequent competing
+            # mortality cannot dominate early stopping on rare clinical endpoints.
+            sel = c1_cal if has_c1_tu else nll_cal
             c1_rep = c1_cal
             lh_for_cif = lh_cal
         else:
-            sel = nll_raw
+            sel = c1_raw if has_c1_tu else nll_raw
             c1_rep = c1_raw
             lh_for_cif = preds_tu
         h_ref = float(spec.horizons_days[-1]) if spec.horizons_days else float(surv_edges[-1])

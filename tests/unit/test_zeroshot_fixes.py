@@ -732,3 +732,50 @@ def test_review_fixes_multistep_rb_ethos_gap_tail_recal_and_export(tmp_path: Pat
     assert exp_sum["cause1_ho"] == "<5"
     assert exp_sum["baseline_recal"] == "<suppressed:5>"
     assert exp_sum["rollout_coverage_mean"] == "<suppressed:5>"
+
+
+def test_admissible_subinterval_sampling_empirical_q_and_fp32_suffix_min() -> None:
+    """Verify partial-bin admissible sampling, skewed empirical quantiles, and FP32 suffix-min."""
+    from apollo._kernels.suffix_min import compute_suffix_min_targets
+    from apollo.modeling.model import _z_to_quantile
+    from apollo.modeling.objectives.unified_gen_surv import HLGaussNumericHead
+
+    torch.manual_seed(0)
+    head = HLGaussNumericHead(hidden_size=8, n_bins=8, v_min=-2.0, v_max=2.0)
+    # Put all mass on bin 5 [0.5, 1.0] and cut mid-bin at u_hi = asinh(0.8) ~= 0.7327
+    with torch.no_grad():
+        for p in head.parameters():
+            p.zero_()
+        last_lin = head.proj[-1]
+        assert isinstance(last_lin, torch.nn.Linear)
+        last_lin.bias[5] = 40.0
+    h = torch.zeros(256, 8)
+    c = torch.zeros(256, 8)
+    u, z = head.sample(h, c, exclude_tails=[4], crit_z_thresh=0.8)
+    u_hi = math.asinh(0.8)
+    assert float(u.min().item()) >= 0.5 - 1e-6
+    assert float(u.max().item()) <= u_hi + 1e-6
+    assert float(z.max().item()) <= 0.8 + 1e-5
+
+    # Skewed right-tailed empirical grid: raw=10.0 is median, raw=10.5 (z=0.5) is q > 0.95
+    skew_grid = np.linspace(9.5, 10.0, 11).tolist() + np.linspace(10.05, 10.5, 10).tolist()
+    ns = {7: (10.0, 1.0, np.asarray(skew_grid, dtype=np.float64))}
+    q_emp = _z_to_quantile(7, 0.5, ns)
+    q_gauss = _z_to_quantile(7, 0.5, None)
+    assert q_emp > 0.95 and abs(q_emp - q_gauss) > 0.20
+
+    # FP32 suffix-min retains exact precision at 10-year horizons (no 1-2 day FP16 ULP error)
+    c_days, next_dt = compute_suffix_min_targets(
+        anc_t_sec=np.array([0], dtype=np.int64),
+        t_cens_sec=3650 * 86400,
+        fut_codes=np.array([5], dtype=np.int64),
+        fut_times_sec=np.array([int(3649.5 * 86400)], dtype=np.int64),
+        fut_num_q=np.array([-1.0], dtype=np.float32),
+        fut_num_z=np.array([0.0], dtype=np.float32),
+        code_to_slot=np.array([-1, -1, -1, -1, -1, 0], dtype=np.int32),
+        lab_to_base_slot=np.full(6, -1, dtype=np.int32),
+        n_targets=1,
+        h_max_days=3650.0,
+    )
+    assert c_days.dtype == np.float32 and next_dt.dtype == np.float32
+    assert abs(float(next_dt[0, 0]) - 3649.5) < 1e-3

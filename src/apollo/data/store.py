@@ -782,7 +782,7 @@ class SurvivalTargetSpec:
         rng: np.random.Generator | None = None,
         code_remap: NDArray[np.int32] | None = None,
         rollup_ancestors: bool = False,
-    ) -> tuple[NDArray[np.int64], NDArray[np.float16], NDArray[np.float16]]:
+    ) -> tuple[NDArray[np.int64], NDArray[np.float32], NDArray[np.float32]]:
         """Extract true-lookahead death- & obs-period-censored survival targets for a chunk."""
         m_tot = self.n_targets
         h_max = float(self.edges_days[-1])
@@ -790,8 +790,8 @@ class SurvivalTargetSpec:
         if n_clin == 0 or m_tot == 0:
             return (
                 np.zeros(0, dtype=np.int64),
-                np.zeros(0, dtype=np.float16),
-                np.zeros((0, m_tot), dtype=np.float16),
+                np.zeros(0, dtype=np.float32),
+                np.zeros((0, m_tot), dtype=np.float32),
             )
 
         off1 = int(store.offsets[subj_idx + 1])
@@ -813,8 +813,8 @@ class SurvivalTargetSpec:
         if n_elig == 0:
             return (
                 np.zeros(0, dtype=np.int64),
-                np.zeros(0, dtype=np.float16),
-                np.zeros((0, m_tot), dtype=np.float16),
+                np.zeros(0, dtype=np.float32),
+                np.zeros((0, m_tot), dtype=np.float32),
             )
 
         k_anc = min(n_elig, int(self.max_anchors_per_doc))

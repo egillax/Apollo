@@ -94,7 +94,7 @@ class ContinuousTimeGatedDeltaNet2(nn.Module):
         v = v.view(b_sz, t_len, m.num_v_heads, m.head_v_dim)
         b = b.view(b_sz, t_len, m.num_heads, m.head_k_dim)
         w = w.view(b_sz, t_len, m.num_v_heads, m.head_v_dim)
-        g = (-m.A_log.float().exp().view(1, 1, m.num_heads, 1) * g).clamp(min=-20.0, max=0.0)
+        g = (-m.A_log.float().exp().view(1, 1, m.num_heads, 1) * g).clamp(min=-5.0, max=0.0)
 
         if m.allow_neg_eigval:
             b = b * 2.0

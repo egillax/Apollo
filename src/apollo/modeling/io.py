@@ -58,6 +58,8 @@ def save_checkpoint(
     surv_spec: SurvivalTargetSpec | None = None,
     vocab_df: pl.DataFrame | None = None,
     vocab_path: Path | str | None = None,
+    numeric_stats_df: pl.DataFrame | None = None,
+    numeric_stats_path: Path | str | None = None,
     metrics: dict[str, Any] | None = None,
     extra_meta: dict[str, Any] | None = None,
     min_vocab_cell_count: int = 5,
@@ -88,6 +90,19 @@ def save_checkpoint(
         tmp_v = out / "vocab.parquet.tmp"
         scrubbed.write_parquet(tmp_v)
         tmp_v.replace(out / "vocab.parquet")
+
+    ns_src = numeric_stats_df
+    if ns_src is None and numeric_stats_path is not None and Path(numeric_stats_path).exists():
+        ns_src = pl.read_parquet(numeric_stats_path)
+    if ns_src is not None and ns_src.height > 0:
+        if min_vocab_cell_count > 0 and "n" in ns_src.columns:
+            ns_clean = ns_src.filter(pl.col("n") >= int(min_vocab_cell_count))
+        else:
+            ns_clean = ns_src
+        if ns_clean.height > 0:
+            tmp_ns = out / "numeric_stats.parquet.tmp"
+            ns_clean.write_parquet(tmp_ns)
+            tmp_ns.replace(out / "numeric_stats.parquet")
 
     prov = build_provenance(
         kind="apollo_checkpoint",

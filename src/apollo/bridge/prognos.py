@@ -1327,12 +1327,47 @@ class _ApolloBaseEstimator(Estimator):
                     f"{sorted(_STANDALONE_SUPPORTED_RECIPES)}). Provide both store_dir and "
                     "row_lookup_path."
                 )
-            _, is_bin_tr, cov_keys_tr, demo_tr = _parse_reference_metadata(
+            col_to_code_tr, is_bin_tr, cov_keys_tr, demo_tr = _parse_reference_metadata(
                 training.features.reference, ckpt_vocab, model.spec.vocab_size
             )
+            # Fit local fallback stats first, then override with checkpoint general-population
+            # numeric_stats.parquet whenever a column maps to a pretrained concept ID so narrow
+            # disease cohorts (e.g., CKD/diabetes) never re-center abnormal labs to z=0, q=0.5.
             numeric_stats = _fit_column_numeric_stats(
                 training.features, is_binary=is_bin_tr, cov_keys=cov_keys_tr, demo=demo_tr
             )
+            ckpt_ns_fp = Path(self.checkpoint_dir) / "numeric_stats.parquet"
+            if ckpt_ns_fp.exists():
+                try:
+                    ns_df = pl.read_parquet(ckpt_ns_fp)
+                    if (
+                        ns_df.height > 0
+                        and "code_id" in ns_df.columns
+                        and "median" in ns_df.columns
+                        and "iqr" in ns_df.columns
+                        and "q_grid" in ns_df.columns
+                    ):
+                        # Pick highest-n row per code_id when unit metadata is absent on Features
+                        if "n" in ns_df.columns:
+                            ns_df = ns_df.sort("n", descending=True)
+                        by_cid: dict[int, dict[str, Any]] = {}
+                        for row in ns_df.iter_rows(named=True):
+                            cid = int(row["code_id"])
+                            if cid not in by_cid and row["q_grid"] is not None:
+                                by_cid[cid] = {
+                                    "median": float(row["median"]),
+                                    "iqr": float(row["iqr"]),
+                                    "q_grid": [float(x) for x in row["q_grid"]],
+                                }
+                        for col_j, cid in enumerate(col_to_code_tr.tolist()):
+                            if (
+                                not is_bin_tr[col_j]
+                                and col_j not in demo_tr.age_years_cols
+                                and int(cid) in by_cid
+                            ):
+                                numeric_stats[cov_keys_tr[col_j]] = by_cid[int(cid)]
+                except OSError:
+                    pass
 
         tr_ds = _make_dataset(
             training.features,

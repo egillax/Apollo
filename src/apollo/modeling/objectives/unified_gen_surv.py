@@ -82,6 +82,53 @@ class HLGaussNumericHead(nn.Module):
             )
         return ce_sum
 
+    def _tail_u_cutoffs(
+        self,
+        *,
+        tails: Sequence[int],
+        crit_z_thresh: float = 2.5,
+        low_q_thresh: float = 0.10,
+        high_q_thresh: float = 0.90,
+        low_q_u_override: float | None = None,
+        high_q_u_override: float | None = None,
+    ) -> tuple[float | None, float | None]:
+        """Return ``(u_lo, u_hi)`` cutoffs in ``u = asinh(z)`` space for the union of ``tails``."""
+        t_set = {int(t) for t in tails}
+        lo_u_cands: list[float] = []
+        hi_u_cands: list[float] = []
+        if 1 in t_set:
+            lo_u_cands.append(math.asinh(-abs(float(crit_z_thresh))))
+        if 2 in t_set:
+            if low_q_u_override is not None and math.isfinite(low_q_u_override):
+                lo_u_cands.append(float(low_q_u_override))
+            else:
+                z_lo = float(
+                    torch.erfinv(
+                        torch.tensor(max(-0.999999, min(0.999999, 2.0 * low_q_thresh - 1.0)))
+                    ).item()
+                    * math.sqrt(2.0)
+                    / 1.349
+                )
+                lo_u_cands.append(math.asinh(z_lo))
+        if 3 in t_set:
+            if high_q_u_override is not None and math.isfinite(high_q_u_override):
+                hi_u_cands.append(float(high_q_u_override))
+            else:
+                z_hi = float(
+                    torch.erfinv(
+                        torch.tensor(max(-0.999999, min(0.999999, 2.0 * high_q_thresh - 1.0)))
+                    ).item()
+                    * math.sqrt(2.0)
+                    / 1.349
+                )
+                hi_u_cands.append(math.asinh(z_hi))
+        if 4 in t_set:
+            hi_u_cands.append(math.asinh(abs(float(crit_z_thresh))))
+
+        u_lo = max(lo_u_cands) if lo_u_cands else None
+        u_hi = min(hi_u_cands) if hi_u_cands else None
+        return u_lo, u_hi
+
     def _tail_bin_fractions(
         self,
         *,
@@ -89,49 +136,28 @@ class HLGaussNumericHead(nn.Module):
         crit_z_thresh: float = 2.5,
         low_q_thresh: float = 0.10,
         high_q_thresh: float = 0.90,
+        low_q_u_override: float | None = None,
+        high_q_u_override: float | None = None,
     ) -> torch.Tensor:
         """Return per-bin overlap fraction ``[n_bins]`` in ``[0, 1]`` for the union of ``tails``."""
-        t_set = {int(t) for t in tails}
         edges = self.edges.float()
         e_lo = edges[:-1]
         e_hi = edges[1:]
         frac = torch.zeros_like(e_lo)
-        if not t_set:
-            return frac
-
-        lo_u_cands: list[float] = []
-        hi_u_cands: list[float] = []
-        if 1 in t_set:
-            lo_u_cands.append(math.asinh(-abs(float(crit_z_thresh))))
-        if 2 in t_set:
-            z_lo = float(
-                torch.erfinv(
-                    torch.tensor(max(-0.999999, min(0.999999, 2.0 * low_q_thresh - 1.0)))
-                ).item()
-                * math.sqrt(2.0)
-                / 1.349
-            )
-            lo_u_cands.append(math.asinh(z_lo))
-        if 3 in t_set:
-            z_hi = float(
-                torch.erfinv(
-                    torch.tensor(max(-0.999999, min(0.999999, 2.0 * high_q_thresh - 1.0)))
-                ).item()
-                * math.sqrt(2.0)
-                / 1.349
-            )
-            hi_u_cands.append(math.asinh(z_hi))
-        if 4 in t_set:
-            hi_u_cands.append(math.asinh(abs(float(crit_z_thresh))))
-
-        if lo_u_cands:
-            u_lo = max(lo_u_cands)
+        u_lo, u_hi = self._tail_u_cutoffs(
+            tails=tails,
+            crit_z_thresh=crit_z_thresh,
+            low_q_thresh=low_q_thresh,
+            high_q_thresh=high_q_thresh,
+            low_q_u_override=low_q_u_override,
+            high_q_u_override=high_q_u_override,
+        )
+        if u_lo is not None:
             frac = frac + (
                 (torch.minimum(e_hi, torch.tensor(u_lo, device=edges.device)) - e_lo)
                 / self.bin_width
             ).clamp(0.0, 1.0)
-        if hi_u_cands:
-            u_hi = min(hi_u_cands)
+        if u_hi is not None:
             frac = frac + (
                 (e_hi - torch.maximum(e_lo, torch.tensor(u_hi, device=edges.device)))
                 / self.bin_width
@@ -149,10 +175,13 @@ class HLGaussNumericHead(nn.Module):
         crit_z_thresh: float = 2.5,
         low_q_thresh: float = 0.10,
         high_q_thresh: float = 0.90,
+        low_q_u_override: float | None = None,
+        high_q_u_override: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample ``(u, z_rob = sinh(u))`` conditioned on ``(h_last, concept_emb)``.
 
-        When ``exclude_tails`` is provided, samples from the conditional non-tail distribution
+        When ``exclude_tails`` is provided, samples from the exact conditional non-tail
+        distribution strictly over the admissible subinterval of each partially excluded bin
         (used by exact survival-weighted Rao-Blackwellized rollouts).
         """
         first_lin = self.proj[0]
@@ -162,19 +191,38 @@ class HLGaussNumericHead(nn.Module):
         probs = F.softmax(logits / max(1e-4, float(temperature)), dim=-1)
         edges = self.edges.float()
         if exclude_tails:
-            tail_frac = self._tail_bin_fractions(
+            e_lo = edges[:-1]
+            e_hi = edges[1:]
+            u_lo, u_hi = self._tail_u_cutoffs(
                 tails=exclude_tails,
                 crit_z_thresh=crit_z_thresh,
                 low_q_thresh=low_q_thresh,
                 high_q_thresh=high_q_thresh,
+                low_q_u_override=low_q_u_override,
+                high_q_u_override=high_q_u_override,
             )
-            keep_frac = (1.0 - tail_frac).clamp(0.0, 1.0)
+            adj_lo = (
+                torch.maximum(e_lo, torch.tensor(u_lo, device=edges.device))
+                if u_lo is not None
+                else e_lo
+            )
+            adj_hi = (
+                torch.minimum(e_hi, torch.tensor(u_hi, device=edges.device))
+                if u_hi is not None
+                else e_hi
+            )
+            adj_width = (adj_hi - adj_lo).clamp(min=0.0)
+            keep_frac = (adj_width / self.bin_width).clamp(0.0, 1.0)
             w_probs = probs * keep_frac.unsqueeze(0)
             denom = w_probs.sum(dim=-1, keepdim=True)
+            has_mass = denom.squeeze(-1) > 1e-12
             safe_probs = torch.where(denom > 1e-12, w_probs / denom.clamp(min=1e-12), probs)
             bin_idx = torch.multinomial(safe_probs, num_samples=1).squeeze(-1)
-            lo = edges[bin_idx]
-            u = lo + torch.rand_like(lo) * self.bin_width
+            lo_full = edges[bin_idx]
+            u_full = lo_full + torch.rand_like(lo_full) * self.bin_width
+            lo_adm = adj_lo[bin_idx]
+            u_adm = lo_adm + torch.rand_like(lo_adm) * adj_width[bin_idx]
+            u = torch.where(has_mass, u_adm, u_full)
             return u, torch.sinh(u)
         bin_idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
         lo = edges[bin_idx]
@@ -192,6 +240,8 @@ class HLGaussNumericHead(nn.Module):
         crit_z_thresh: float = 2.5,
         low_q_thresh: float = 0.10,
         high_q_thresh: float = 0.90,
+        low_q_u_override: float | None = None,
+        high_q_u_override: float | None = None,
     ) -> torch.Tensor:
         """Exact piecewise-uniform tail probability ``P(value in union(tails) | h_last, code)``.
 
@@ -213,6 +263,8 @@ class HLGaussNumericHead(nn.Module):
             crit_z_thresh=crit_z_thresh,
             low_q_thresh=low_q_thresh,
             high_q_thresh=high_q_thresh,
+            low_q_u_override=low_q_u_override,
+            high_q_u_override=high_q_u_override,
         )
         return (probs * frac.unsqueeze(0)).sum(dim=-1).clamp(0.0, 1.0)
 

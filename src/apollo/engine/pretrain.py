@@ -566,6 +566,7 @@ def run_pretrain(
                                 best_dir,
                                 surv_spec=surv_spec,
                                 vocab_df=tr_store.vocab_df,
+                                numeric_stats_df=tr_store.numeric_stats_df,
                                 metrics=_json_safe(vm),
                                 extra_meta={"step": step, "tokens_seen": tokens_seen},
                             )
@@ -584,6 +585,7 @@ def run_pretrain(
                     best_dir,
                     surv_spec=surv_spec,
                     vocab_df=tr_store.vocab_df,
+                    numeric_stats_df=tr_store.numeric_stats_df,
                     metrics=_json_safe(best_val_metrics),
                     extra_meta={"step": step, "tokens_seen": tokens_seen},
                 )
@@ -592,6 +594,7 @@ def run_pretrain(
                 last_dir,
                 surv_spec=surv_spec,
                 vocab_df=tr_store.vocab_df,
+                numeric_stats_df=tr_store.numeric_stats_df,
                 metrics=_json_safe(best_val_metrics),
                 extra_meta={"step": step, "tokens_seen": tokens_seen},
             )
