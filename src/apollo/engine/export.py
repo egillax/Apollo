@@ -58,6 +58,7 @@ _OUTCOME_METRIC_KEYS = frozenset(
         "pe_nll_cause2",
         "rollout_coverage_mean",
         "tuning_rollout_coverage_mean",
+        "epoch_logs",
     }
 )
 _CALIBRATION_KEYS = frozenset(
@@ -245,6 +246,7 @@ def _suppress_dict(
                 "held_out_platt",
                 "rollout_coverage_mean",
                 "tuning_rollout_coverage_mean",
+                "epoch_logs",
             ):
                 if sib_k in out:
                     out[sib_k] = f"<suppressed:{min_cell_count}>"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,7 +13,7 @@ import pytest
 import torch
 
 import apollo
-from apollo.core.specs import BOS_ID, AdaptSpec, ModelSpec, PretrainSpec
+from apollo.core.specs import BOS_ID, AdaptSpec, ExportSpec, ModelSpec, PretrainSpec
 from apollo.data.builder import TimelineStoreBuilder
 from apollo.data.store import compute_causal_within_code_delta
 from apollo.engine.adapt import (
@@ -265,7 +266,9 @@ def test_fit_temperature_binary_and_llrd_plr_exemption() -> None:
     assert float(p2g[id(clf.model.backbone.layers[0].mlp.w_down.weight)]["weight_decay"]) == 0.0
 
 
-def test_adapt_tier_a_v3_binary_and_competing_risk_end_to_end(tmp_path: Path) -> None:
+def test_adapt_tier_a_v3_binary_and_competing_risk_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """End-to-end Apollo v2 pretrain + Tier-A v3 adapt (binary & competing-risk + cache hit)."""
     meds_dir, bin_dir, cr_dir = _build_synthetic_meds(tmp_path)
     store_dir = tmp_path / "store"
@@ -338,6 +341,33 @@ def test_adapt_tier_a_v3_binary_and_competing_risk_end_to_end(tmp_path: Path) ->
     assert 0.25 <= res_b["ft"]["temp_cal"] <= 4.0
     assert res_b["ft"]["l2_sp"] == 0.1 and res_b["ft"]["min_batch_patients"] == 8
 
+    for st_name in ("ep_probe", "ft"):
+        p_path = tmp_path / "ad_b" / st_name / "progress.jsonl"
+        assert p_path.exists()
+        rows = [
+            json.loads(line) for line in p_path.read_text(encoding="utf-8").splitlines() if line
+        ]
+        assert len(rows) >= 1
+        assert rows == res_b[st_name]["epoch_logs"]
+        for r in rows:
+            assert r["stage"] == st_name
+            assert r["cohort"] == "aki_bin"
+            assert r["step"] > 0 and r["total_steps"] >= r["step"]
+            assert isinstance(r["is_best"], bool)
+            assert "tuning_nll" in r and "best_tuning_nll" in r
+            assert "tuning_auroc" in r and "tuning_auprc" in r
+            assert "train_nll" in r and "elapsed_s" in r
+
+    # Verify small-cell export suppression redacts epoch_logs
+    exp_json = apollo.export_study(
+        tmp_path / "ad_b",
+        tmp_path / "exp_b",
+        spec=ExportSpec(min_cell_count=20),
+    )
+    exp_payload = json.loads(exp_json.read_text(encoding="utf-8"))
+    assert exp_payload["summaries"]["ft/summary.json"]["epoch_logs"] == "<suppressed:20>"
+    assert exp_payload["summaries"]["ep_probe/summary.json"]["epoch_logs"] == "<suppressed:20>"
+
     # Competing-risk with cause1_balance + calibrated_early_stop + reuse_cached_probe
     cr_cohort = apollo.TaskCohort.from_meds(
         cr_dir, stores, task_type="competing_risk", max_seq_len=32, name="ckd_cr"
@@ -371,6 +401,22 @@ def test_adapt_tier_a_v3_binary_and_competing_risk_end_to_end(tmp_path: Path) ->
     res_cr = apollo.adapt(ckpt_dir, stores, cr_cohort, adapt_spec=ad_cr, out_dir=tmp_path / "ad_cr")
     assert res_cr["ft"]["readout"] == "numeric_ep_v3"
     assert res_cr["ft"]["cause1_weight"] >= 1.0
+    cr_rows = [
+        json.loads(line)
+        for line in (tmp_path / "ad_cr" / "ft" / "progress.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line
+    ]
+    assert len(cr_rows) >= 1 and cr_rows == res_cr["ft"]["epoch_logs"]
+    assert "tuning_c1_nll" in cr_rows[-1] and "tuning_oe" in cr_rows[-1]
+
+    captured = capsys.readouterr().out
+    assert "[EP_PROBE_START aki_bin]" in captured
+    assert "[EP_PROBE_EVAL aki_bin]" in captured
+    assert "[FT_START aki_bin]" in captured
+    assert "[FT_EVAL aki_bin]" in captured
+    assert "[FT_EVAL ckd_cr]" in captured
 
 
 @pytest.mark.gpu

@@ -22,8 +22,11 @@ from apollo._kernels.binning import EthosTokenLayout
 from apollo._kernels.ipcw import (
     apply_baseline_hazard_recalibration,
     bce_logloss,
+    binary_metrics,
     compute_exposures,
     fit_baseline_hazard_recalibration,
+    hazards_to_cif,
+    ipcw_metrics,
     make_interval_edges,
     marginal_log_hazards,
     pe_competing_risk_nll_numpy,
@@ -65,6 +68,63 @@ from apollo.modeling.views import DownstreamViewDataset, build_downstream_datase
 def _all_params_cuda(groups: list[dict[str, Any]]) -> bool:
     params = [p for g in groups for p in g["params"]]
     return bool(params) and all(p.is_cuda for p in params)
+
+
+def _json_safe(v: Any) -> Any:  # noqa: ANN401
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if isinstance(v, dict):
+        return {k: _json_safe(val) for k, val in v.items()}
+    if isinstance(v, list):
+        return [_json_safe(x) for x in v]
+    return v
+
+
+def _reset_progress_jsonl(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+
+
+def _append_progress_jsonl(path: Path, row: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(_json_safe(row), allow_nan=False) + "\n"
+    with path.open("a", encoding="utf-8") as f:
+        f.write(line)
+        f.flush()
+
+
+def _fmt_metric(v: Any, prec: int = 4) -> str:  # noqa: ANN401
+    if v is None or isinstance(v, bool):
+        return "nan"
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return "nan"
+    return f"{fv:.{prec}f}" if math.isfinite(fv) else "nan"
+
+
+def _format_eval_progress_line(stage: str, cohort_name: str, row: dict[str, Any]) -> str:
+    star = " *" if row.get("is_best") else ""
+    parts = [
+        f"[{stage} {cohort_name}]",
+        f"ep={_fmt_metric(row.get('epoch'), 2)}",
+        f"step={int(row.get('step', 0))}/{int(row.get('total_steps', 0))}",
+        f"tr_nll={_fmt_metric(row.get('train_nll'), 4)}",
+        f"tu_nll={_fmt_metric(row.get('tuning_nll'), 4)}",
+        f"best={_fmt_metric(row.get('best_tuning_nll'), 4)}",
+        f"tu_roc={_fmt_metric(row.get('tuning_auroc'), 4)}",
+    ]
+    if row.get("tuning_auprc") is not None:
+        parts.append(f"tu_ap={_fmt_metric(row.get('tuning_auprc'), 4)}")
+    if row.get("tuning_oe") is not None:
+        parts.append(f"tu_oe={_fmt_metric(row.get('tuning_oe'), 3)}")
+    if row.get("tuning_temp") is not None:
+        parts.append(f"T={_fmt_metric(row.get('tuning_temp'), 2)}")
+    pat = int(row.get("patience", 0))
+    no_imp = int(row.get("no_improve", 0))
+    parts.append(f"no_imp={no_imp}/{pat}" if pat > 0 else f"no_imp={no_imp}")
+    parts.append(f"t={_fmt_metric(row.get('elapsed_s'), 1)}s{star}")
+    return " ".join(parts)
 
 
 def _probs_to_logits(p: NDArray[np.float64], eps: float = 1e-7) -> NDArray[np.float64]:
@@ -1097,21 +1157,64 @@ def run_adapt(
 
     def eval_tuning_nll(
         preds_tu: NDArray[np.float64],
-    ) -> tuple[float, float, NDArray[np.float64]]:
+    ) -> tuple[float, float, NDArray[np.float64], dict[str, Any]]:
         if spec.task_type == "binary":
+            ll_raw = bce_logloss(cohort["tuning"].labels, preds_tu)
             if spec.calibrated_early_stop:
                 t_opt, ll_cal, p_cal = fit_temperature_binary(cohort["tuning"].labels, preds_tu)
-                return ll_cal, t_opt, p_cal
-            return bce_logloss(cohort["tuning"].labels, preds_tu), 1.0, preds_tu
-        assert surv_tu_np is not None
+                sel = ll_cal
+                preds_sel = p_cal
+            else:
+                t_opt = 1.0
+                sel = ll_raw
+                preds_sel = preds_tu
+            m_tu = binary_metrics(cohort["tuning"].labels, preds_sel)
+            tu_log: dict[str, Any] = {
+                "tuning_nll": round(float(sel), 6) if math.isfinite(sel) else None,
+                "tuning_nll_raw": round(float(ll_raw), 6) if math.isfinite(ll_raw) else None,
+                "tuning_temp": round(float(t_opt), 4),
+                "tuning_auroc": (
+                    round(float(m_tu["auroc"]), 5) if math.isfinite(m_tu["auroc"]) else None
+                ),
+                "tuning_auprc": (
+                    round(float(m_tu["auprc"]), 5) if math.isfinite(m_tu["auprc"]) else None
+                ),
+            }
+            return sel, t_opt, preds_sel, tu_log
+        assert surv_tu_np is not None and surv_edges is not None
+        nll_raw, c1_raw, _ = pe_competing_risk_nll_numpy(preds_tu, *surv_tu_np)
+        has_c2_tu = bool(np.any(surv_tu_np[2] == 2))
         if spec.calibrated_early_stop:
             d1, d2 = fit_baseline_hazard_recalibration(preds_tu, *surv_tu_np)
             lh_cal = apply_baseline_hazard_recalibration(preds_tu, d1, d2)
             nll_cal, c1_cal, _ = pe_competing_risk_nll_numpy(lh_cal, *surv_tu_np)
-            has_c2_tu = bool(np.any(surv_tu_np[2] == 2))
-            return (nll_cal if has_c2_tu else c1_cal), 1.0, preds_tu
-        nll, _, _ = pe_competing_risk_nll_numpy(preds_tu, *surv_tu_np)
-        return nll, 1.0, preds_tu
+            sel = nll_cal if has_c2_tu else c1_cal
+            c1_rep = c1_cal
+            lh_for_cif = lh_cal
+        else:
+            sel = nll_raw
+            c1_rep = c1_raw
+            lh_for_cif = preds_tu
+        h_ref = float(spec.horizons_days[-1]) if spec.horizons_days else float(surv_edges[-1])
+        tu_cif = hazards_to_cif(lh_for_cif, surv_edges, horizon=h_ref, cause=1)
+        tu_ipcw = ipcw_metrics(
+            tu_cif, cohort["tuning"].event_time_days, cohort["tuning"].event_type, h_ref
+        )
+        tu_log = {
+            "tuning_nll": round(float(sel), 6) if math.isfinite(sel) else None,
+            "tuning_nll_raw": round(float(nll_raw), 6) if math.isfinite(nll_raw) else None,
+            "tuning_c1_nll": round(float(c1_rep), 6) if math.isfinite(c1_rep) else None,
+            "tuning_auroc": (
+                round(float(tu_ipcw["auroc"]), 5) if math.isfinite(tu_ipcw["auroc"]) else None
+            ),
+            "tuning_auprc": (
+                round(float(tu_ipcw["auprc"]), 5) if math.isfinite(tu_ipcw["auprc"]) else None
+            ),
+            "tuning_oe": (
+                round(float(tu_ipcw["ipcw_oe"]), 4) if math.isfinite(tu_ipcw["ipcw_oe"]) else None
+            ),
+        }
+        return sel, 1.0, preds_tu, tu_log
 
     results: dict[str, Any] = {}
     probe_key = "linear_probe" if spec.mode == "linear_probe" else "ep_probe"
@@ -1162,7 +1265,7 @@ def run_adapt(
         raw_cached_tu = predict_all(
             clf, ds["tuning"], pack_tokens=eval_pack, device=dev, num_workers=spec.num_workers
         )
-        warm_tu_nll, warm_temp, warm_preds_tu = eval_tuning_nll(raw_cached_tu)
+        warm_tu_nll, warm_temp, warm_preds_tu, _ = eval_tuning_nll(raw_cached_tu)
         if spec.mode == "both":
             sum_fp = ep_dir / "summary.json"
             if sum_fp.exists():
@@ -1240,6 +1343,18 @@ def run_adapt(
         ap_step = 0
         ap_no_imp = 0
         ap_done = False
+        ep_logs: list[dict[str, Any]] = []
+        ep_progress_path = ep_dir / "progress.jsonl"
+        _reset_progress_jsonl(ep_progress_path)
+        print(
+            f"[{probe_key.upper()}_START {cohort.name}] "
+            f"head_params={sum(p.numel() for p in head_params)} "
+            f"epochs={ap_epochs} total_steps={ap_tot} eval_every={ap_eval_every} "
+            f"patience={spec.patience}",
+            flush=True,
+        )
+        ap_tr_loss_sum = 0.0
+        ap_tr_n = 0
 
         for ep in range(1, ap_epochs + 1):
             ap_sampler.set_epoch(1000 + ep)
@@ -1271,10 +1386,13 @@ def run_adapt(
                 for pg in opt_a.param_groups:
                     pg["lr"] = spec.lr_probe * mult
                 bg = batch.to(dev)
+                n_b = int(bg.row_indices.numel())
                 opt_a.zero_grad(set_to_none=True)
                 loss = train_loss(clf.forward_logits(bg, frozen_backbone=True), bg.row_indices)
                 if not bool(torch.isfinite(loss).item()):
                     raise TrainingError(f"Non-finite probe loss at step={ap_step + 1}")
+                ap_tr_loss_sum += float(loss.detach().item()) * n_b
+                ap_tr_n += n_b
                 loss.backward()
                 gn = torch.nn.utils.clip_grad_norm_(head_params, 1.0)
                 if not bool(torch.isfinite(gn).item()):
@@ -1292,6 +1410,10 @@ def run_adapt(
                     and (b_idx == cur_ep_steps or ap_step >= ap_tot or is_last_batch_of_run)
                 )
                 if do_eval:
+                    ep_frac = round((ep - 1) + b_idx / cur_ep_steps, 2)
+                    tr_nll = (ap_tr_loss_sum / ap_tr_n) if ap_tr_n > 0 else float("nan")
+                    ap_tr_loss_sum = 0.0
+                    ap_tr_n = 0
                     preds_tu_raw = predict_all(
                         clf,
                         ds["tuning"],
@@ -1302,17 +1424,18 @@ def run_adapt(
                     clf.model.eval()
                     for mod in head_mods:
                         mod.train()
-                    tu_nll, tu_temp, preds_tu_sel = eval_tuning_nll(preds_tu_raw)
+                    tu_nll, tu_temp, preds_tu_sel, tu_log = eval_tuning_nll(preds_tu_raw)
                     if not math.isfinite(tu_nll):
                         raise TrainingError(
                             f"Non-finite tuning NLL ({tu_nll}) during Stage-1 probe "
                             f"at step={ap_step}"
                         )
-                    if tu_nll < best_ap_nll - 1e-5:
+                    improved = tu_nll < best_ap_nll - 1e-5
+                    if improved:
                         best_ap_nll = tu_nll
                         best_ap_temp = tu_temp
                         best_ap_preds_tu = preds_tu_sel
-                        best_ap_ep = round((ep - 1) + b_idx / cur_ep_steps, 2)
+                        best_ap_ep = ep_frac
                         ap_no_imp = 0
                         best_ap_states = [
                             {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
@@ -1320,6 +1443,28 @@ def run_adapt(
                         ]
                     else:
                         ap_no_imp += 1
+                    ap_row: dict[str, Any] = {
+                        "stage": probe_key,
+                        "cohort": cohort.name,
+                        "epoch": ep_frac,
+                        "step": ap_step,
+                        "total_steps": ap_tot,
+                        "train_nll": round(tr_nll, 6) if math.isfinite(tr_nll) else None,
+                        **tu_log,
+                        "best_tuning_nll": round(float(best_ap_nll), 6),
+                        "is_best": bool(improved),
+                        "no_improve": int(ap_no_imp),
+                        "patience": int(spec.patience),
+                        "elapsed_s": round(time.perf_counter() - ta0, 2),
+                    }
+                    ep_logs.append(ap_row)
+                    _append_progress_jsonl(ep_progress_path, ap_row)
+                    print(
+                        _format_eval_progress_line(
+                            f"{probe_key.upper()}_EVAL", cohort.name, ap_row
+                        ),
+                        flush=True,
+                    )
                     if ap_step >= ap_tot or (spec.patience > 0 and ap_no_imp >= spec.patience):
                         ap_done = True
                         break
@@ -1353,6 +1498,7 @@ def run_adapt(
             "head_params": int(sum(p.numel() for p in head_params)),
             "calibrated_early_stop": bool(spec.calibrated_early_stop),
             "temp_cal": float(best_ap_temp),
+            "epoch_logs": ep_logs,
             "seconds": round(time.perf_counter() - ta0, 2),
         }
         if spec.task_type == "binary":
@@ -1388,7 +1534,7 @@ def run_adapt(
             raw_warm_tu = predict_all(
                 clf, ds["tuning"], pack_tokens=eval_pack, device=dev, num_workers=spec.num_workers
             )
-            warm_tu_nll, warm_temp, warm_preds_tu = eval_tuning_nll(raw_warm_tu)
+            warm_tu_nll, warm_temp, warm_preds_tu, _ = eval_tuning_nll(raw_warm_tu)
 
         for p in clf.parameters():
             p.requires_grad = True
@@ -1467,6 +1613,18 @@ def run_adapt(
         no_imp = 0
         gstep = 0
         stop_early = False
+        ft_dir = od / "ft"
+        ft_logs: list[dict[str, Any]] = []
+        ft_progress_path = ft_dir / "progress.jsonl"
+        _reset_progress_jsonl(ft_progress_path)
+        print(
+            f"[FT_START {cohort.name}] warm_tu_nll={_fmt_metric(warm_tu_nll, 4)} "
+            f"epochs={n_epochs} total_steps={total_steps} eval_every={ft_eval_every} "
+            f"min_es_step={min_early_stop_step} patience={spec.patience}",
+            flush=True,
+        )
+        ft_tr_loss_sum = 0.0
+        ft_tr_n = 0
 
         for ep in range(1, n_epochs + 1):
             tr_sampler.set_epoch(ep)
@@ -1504,6 +1662,8 @@ def run_adapt(
                     loss_sum = train_loss(logits, bg.row_indices, reduction="sum")
                     if not bool(torch.isfinite(loss_sum).item()):
                         raise TrainingError(f"Non-finite fine-tune loss at step={gstep + 1}")
+                    ft_tr_loss_sum += float(loss_sum.detach().item())
+                    ft_tr_n += n_b
                     (loss_sum / float(min_bp)).backward()
                     acc_patients += n_b
                     if acc_patients < min_bp and b_idx < n_micro:
@@ -1518,6 +1678,8 @@ def run_adapt(
                     loss = train_loss(logits, bg.row_indices, reduction="mean")
                     if not bool(torch.isfinite(loss).item()):
                         raise TrainingError(f"Non-finite fine-tune loss at step={gstep + 1}")
+                    ft_tr_loss_sum += float(loss.detach().item()) * n_b
+                    ft_tr_n += n_b
                     loss.backward()
 
                 mult = (
@@ -1568,6 +1730,10 @@ def run_adapt(
                     and (ep_opt_step in eval_pts or gstep >= total_steps or is_final_ft_step)
                 )
                 if do_eval:
+                    ep_frac = round((ep - 1) + ep_opt_step / max(1, ep_opt_total), 2)
+                    tr_nll = (ft_tr_loss_sum / ft_tr_n) if ft_tr_n > 0 else float("nan")
+                    ft_tr_loss_sum = 0.0
+                    ft_tr_n = 0
                     live_backup: dict[str, torch.Tensor] | None = None
                     if use_ema and ema_shadow is not None:
                         live_backup = {
@@ -1586,22 +1752,43 @@ def run_adapt(
                         device=dev,
                         num_workers=spec.num_workers,
                     )
-                    tu_nll, tu_temp, preds_tu_sel = eval_tuning_nll(preds_tu_raw)
+                    tu_nll, tu_temp, preds_tu_sel, tu_log = eval_tuning_nll(preds_tu_raw)
                     if not math.isfinite(tu_nll):
                         raise TrainingError(
                             f"Non-finite tuning NLL ({tu_nll}) during fine-tuning at step={gstep}"
                         )
-                    if tu_nll < best_tu_nll - 1e-5:
+                    improved = tu_nll < best_tu_nll - 1e-5
+                    if improved:
                         best_tu_nll = tu_nll
                         best_temp = tu_temp
                         best_preds_tu = preds_tu_sel
-                        best_ep = round((ep - 1) + ep_opt_step / max(1, ep_opt_total), 2)
+                        best_ep = ep_frac
                         no_imp = 0
                         best_state = {
                             k: v.detach().cpu().clone() for k, v in clf.state_dict().items()
                         }
                     else:
                         no_imp += 1
+                    ft_row: dict[str, Any] = {
+                        "stage": "ft",
+                        "cohort": cohort.name,
+                        "epoch": ep_frac,
+                        "step": gstep,
+                        "total_steps": total_steps,
+                        "train_nll": round(tr_nll, 6) if math.isfinite(tr_nll) else None,
+                        **tu_log,
+                        "best_tuning_nll": round(float(best_tu_nll), 6),
+                        "is_best": bool(improved),
+                        "no_improve": int(no_imp),
+                        "patience": int(spec.patience),
+                        "elapsed_s": round(time.perf_counter() - tf0, 2),
+                    }
+                    ft_logs.append(ft_row)
+                    _append_progress_jsonl(ft_progress_path, ft_row)
+                    print(
+                        _format_eval_progress_line("FT_EVAL", cohort.name, ft_row),
+                        flush=True,
+                    )
                     if live_backup is not None:
                         with torch.no_grad():
                             sd_cur = clf.state_dict()
@@ -1619,7 +1806,6 @@ def run_adapt(
                 break
 
         clf.load_state_dict(best_state, strict=True)
-        ft_dir = od / "ft"
         if spec.save_ft_checkpoint:
             save_checkpoint(
                 clf.model,
@@ -1648,6 +1834,7 @@ def run_adapt(
             "calibrated_early_stop": bool(spec.calibrated_early_stop),
             "temp_cal": float(best_temp),
             "cause1_weight": float(cause1_weight),
+            "epoch_logs": ft_logs,
             "seconds": round(time.perf_counter() - tf0, 2),
         }
         if spec.task_type == "binary":
