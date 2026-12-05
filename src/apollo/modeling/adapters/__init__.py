@@ -7,6 +7,7 @@ from apollo.modeling.adapters.null_key_ep import (
     NullKeyEfficientProbing,
     NumericAwareEP,
     ResidualSwiGLUHead,
+    StructuredNullKeyEP,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "NullKeyEfficientProbing",
     "NumericAwareEP",
     "ResidualSwiGLUHead",
+    "StructuredNullKeyEP",
 ]

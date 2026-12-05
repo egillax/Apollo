@@ -1169,8 +1169,8 @@ class FittedApolloEstimator(FittedEstimator):
                 vocab_df=self._ckpt_vocab,
                 extra_meta={"saved_by": "apollo.bridge.prognos"},
             )
-        ep_pool = self._clf.ep_pool
-        if ep_pool is None:
+        pool = self._clf.ep_pool or self._clf.s4_pool or self._clf.v3_pool
+        if pool is None:
             raise CheckpointError("FittedApolloEstimator requires an EP pooling head")
         save_adapter_state(
             self._clf.probe_head_modules(),
@@ -1187,15 +1187,16 @@ class FittedApolloEstimator(FittedEstimator):
             "outcome_type": self._outcome_type,
             "task_type": self._clf.task_type,
             "mode": self._mode,
+            "readout": self._clf.readout,
             "recipe_name": self._clf.model.spec.recipe_name,
             "has_bundled_backbone": has_backbone,
             "checkpoint_name": Path(self._checkpoint_dir).name,
             "checkpoint_weights_sha256": self._checkpoint_sha256,
             "row_lookup_sha256": self._row_lookup_sha256,
-            "n_queries": ep_pool.n_queries,
-            "attn_dq": ep_pool.d_q,
-            "attn_dv": ep_pool.d_v,
-            "ep_use_x0": ep_pool.use_x0,
+            "n_queries": pool.n_queries,
+            "attn_dq": pool.d_q,
+            "attn_dv": pool.d_v,
+            "ep_use_x0": bool(getattr(pool, "use_x0", False)),
             "n_surv_bins": self._clf.n_surv_bins,
             "surv_edges": (None if self._surv_edges is None else self._surv_edges.tolist()),
             "baseline_recal": [float(self._baseline_recal[0]), float(self._baseline_recal[1])],
@@ -1223,6 +1224,7 @@ class _ApolloBaseEstimator(Estimator):
     strict_before_index: bool = False
     max_seq_len: int = 2048
     pack_tokens: int = 16384
+    readout: Literal["ep", "structured_ep", "numeric_ep_v3"] = "ep"
     n_queries: int = 8
     attn_dq: int = 64
     attn_dv: int = 64
@@ -1237,6 +1239,7 @@ class _ApolloBaseEstimator(Estimator):
     weight_decay: float = 0.02
     l2_sp: float = 0.0
     ema_decay: float = 0.0
+    post_warmup_ema: bool = False
     calibrated_early_stop: bool = False
     patience: int = 3
     bundle_backbone: bool = False
@@ -1246,6 +1249,11 @@ class _ApolloBaseEstimator(Estimator):
     def __post_init__(self) -> None:
         if self.mode not in ("ep_probe", "ft"):
             raise SpecError(f"Unsupported mode={self.mode!r}; expected 'ep_probe' or 'ft'")
+        if self.readout not in ("ep", "structured_ep", "numeric_ep_v3"):
+            raise SpecError(
+                f"Unsupported readout={self.readout!r}; "
+                "expected 'ep', 'structured_ep', or 'numeric_ep_v3'"
+            )
         if (self.store_dir is None) != (self.row_lookup_path is None):
             raise SpecError("store_dir and row_lookup_path must either both be set or both be None")
         if self.max_seq_len < 4:
@@ -1457,6 +1465,7 @@ class _ApolloBaseEstimator(Estimator):
             prior_logit=prior_logit,
             n_surv_bins=int(n_surv_bins),
             init_log_haz=init_log_haz,
+            readout=self.readout,
         ).to(device=dev, dtype=torch.float32)
 
         y_tr_t = torch.from_numpy(y_tr.astype(np.float32)).to(dev)
@@ -1678,11 +1687,18 @@ class _ApolloBaseEstimator(Estimator):
                                             p.lerp_(p0, step_sp)
                         ft_step += 1
                         if use_ema and ema_shadow is not None:
-                            d_eff = min(self.ema_decay, (1.0 + ft_step) / (10.0 + ft_step))
-                            with torch.no_grad():
-                                for k, v in clf.state_dict().items():
-                                    if k in ema_shadow:
-                                        ema_shadow[k].lerp_(v.detach(), 1.0 - d_eff)
+                            if self.post_warmup_ema and ft_step <= warm_ft:
+                                with torch.no_grad():
+                                    for k, v in clf.state_dict().items():
+                                        if k in ema_shadow:
+                                            ema_shadow[k].copy_(v.detach())
+                            else:
+                                ema_step = (ft_step - warm_ft) if self.post_warmup_ema else ft_step
+                                d_eff = min(self.ema_decay, (1.0 + ema_step) / (10.0 + ema_step))
+                                with torch.no_grad():
+                                    for k, v in clf.state_dict().items():
+                                        if k in ema_shadow:
+                                            ema_shadow[k].lerp_(v.detach(), 1.0 - d_eff)
 
                     if val_ds is not None:
                         live_backup: dict[str, torch.Tensor] | None = None
@@ -1793,6 +1809,9 @@ class _ApolloBaseEstimator(Estimator):
             task_type: TaskType = meta["task_type"]
             outcome_type: OutcomeType = meta["outcome_type"]
             mode_val: Literal["ep_probe", "ft"] = meta["mode"]
+            readout_val = str(meta.get("readout", "ep"))
+            if readout_val not in ("ep", "structured_ep", "numeric_ep_v3"):
+                raise CheckpointError(f"Unsupported readout={readout_val!r} in {od}")
             n_queries = int(meta["n_queries"])
             attn_dq = int(meta["attn_dq"])
             attn_dv = int(meta["attn_dv"])
@@ -1841,6 +1860,7 @@ class _ApolloBaseEstimator(Estimator):
             attn_dv=attn_dv,
             ep_use_x0=ep_use_x0,
             n_surv_bins=n_surv_bins,
+            readout=readout_val,
         ).to(device=dev, dtype=torch.float32)
         expected_adapter_meta = {
             "outcome_type": outcome_type,

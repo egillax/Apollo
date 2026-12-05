@@ -55,9 +55,11 @@ def _resolve_cli_tar_days(args: argparse.Namespace) -> float:
 
 def _resolve_readout_dims(args: argparse.Namespace) -> tuple[int, int, int]:
     is_num_v3 = args.readout == "numeric_ep_v3"
-    n_q = (16 if is_num_v3 else 8) if args.n_queries is None else int(args.n_queries)
+    is_struct = args.readout == "structured_ep"
+    n_q = (16 if (is_num_v3 or is_struct) else 8) if args.n_queries is None else int(args.n_queries)
     d_q = 64 if args.attn_dq is None else int(args.attn_dq)
-    d_v = (16 if is_num_v3 else 64) if args.attn_dv is None else int(args.attn_dv)
+    default_dv = 32 if is_struct else (16 if is_num_v3 else 64)
+    d_v = default_dv if args.attn_dv is None else int(args.attn_dv)
     return n_q, d_q, d_v
 
 
@@ -171,14 +173,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--out-dir", type=Path, required=True)
     p_ad.add_argument("--task-type", choices=("binary", "competing_risk"), default="binary")
     p_ad.add_argument("--mode", choices=_ADAPT_MODES, default="both")
-    p_ad.add_argument("--readout", choices=("ep", "numeric_ep_v3", "linear"), default="ep")
+    p_ad.add_argument(
+        "--readout", choices=("ep", "structured_ep", "numeric_ep_v3", "linear"), default="ep"
+    )
     p_ad.add_argument("--n-queries", type=int, default=None)
     p_ad.add_argument("--attn-dq", type=int, default=None)
     p_ad.add_argument("--attn-dv", type=int, default=None)
     p_ad.add_argument("--ep-use-x0", action="store_true")
+    p_ad.add_argument("--probe-patience", type=int, default=None)
     p_ad.add_argument("--calibrated-early-stop", action="store_true")
     p_ad.add_argument("--l2-sp", type=float, default=0.0)
     p_ad.add_argument("--ema-decay", type=float, default=0.0)
+    p_ad.add_argument("--post-warmup-ema", action="store_true")
     p_ad.add_argument("--lr-plr", type=float, default=0.0)
     p_ad.add_argument("--ft-backbone-dropout", type=float, default=0.0)
     p_ad.add_argument("--evals-per-epoch", type=int, default=0)
@@ -233,14 +239,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--backbone", choices=("hybrid_gdn2", "causal_transformer"), default=None)
     p_bm.add_argument("--task-type", choices=("binary", "competing_risk"), default="binary")
     p_bm.add_argument("--mode", choices=_ADAPT_MODES, default="ep_probe")
-    p_bm.add_argument("--readout", choices=("ep", "numeric_ep_v3", "linear"), default="ep")
+    p_bm.add_argument(
+        "--readout", choices=("ep", "structured_ep", "numeric_ep_v3", "linear"), default="ep"
+    )
     p_bm.add_argument("--n-queries", type=int, default=None)
     p_bm.add_argument("--attn-dq", type=int, default=None)
     p_bm.add_argument("--attn-dv", type=int, default=None)
     p_bm.add_argument("--ep-use-x0", action="store_true")
+    p_bm.add_argument("--probe-patience", type=int, default=None)
     p_bm.add_argument("--calibrated-early-stop", action="store_true")
     p_bm.add_argument("--l2-sp", type=float, default=0.0)
     p_bm.add_argument("--ema-decay", type=float, default=0.0)
+    p_bm.add_argument("--post-warmup-ema", action="store_true")
     p_bm.add_argument("--lr-plr", type=float, default=0.0)
     p_bm.add_argument("--ft-backbone-dropout", type=float, default=0.0)
     p_bm.add_argument("--evals-per-epoch", type=int, default=0)
@@ -409,14 +419,16 @@ def main(argv: list[str] | None = None) -> int:
         ad_spec = AdaptSpec(
             task_type=cast(TaskType, args.task_type),
             mode=cast(Literal["ep_probe", "linear_probe", "ft", "both", "zeroshot"], args.mode),
-            readout=cast(Literal["ep", "numeric_ep_v3", "linear"], args.readout),
+            readout=cast(Literal["ep", "structured_ep", "numeric_ep_v3", "linear"], args.readout),
             n_queries=n_q,
             attn_dq=d_q,
             attn_dv=d_v,
             ep_use_x0=bool(args.ep_use_x0),
+            probe_patience=(None if args.probe_patience is None else int(args.probe_patience)),
             calibrated_early_stop=bool(args.calibrated_early_stop),
             l2_sp=float(args.l2_sp),
             ema_decay=float(args.ema_decay),
+            post_warmup_ema=bool(args.post_warmup_ema),
             lr_plr=float(args.lr_plr),
             ft_backbone_dropout=float(args.ft_backbone_dropout),
             evals_per_epoch=int(args.evals_per_epoch),
@@ -499,14 +511,16 @@ def main(argv: list[str] | None = None) -> int:
         ad_spec = AdaptSpec(
             task_type=cast(TaskType, args.task_type),
             mode=cast(Literal["ep_probe", "linear_probe", "ft", "both", "zeroshot"], args.mode),
-            readout=cast(Literal["ep", "numeric_ep_v3", "linear"], args.readout),
+            readout=cast(Literal["ep", "structured_ep", "numeric_ep_v3", "linear"], args.readout),
             n_queries=n_q,
             attn_dq=d_q,
             attn_dv=d_v,
             ep_use_x0=bool(args.ep_use_x0),
+            probe_patience=(None if args.probe_patience is None else int(args.probe_patience)),
             calibrated_early_stop=bool(args.calibrated_early_stop),
             l2_sp=float(args.l2_sp),
             ema_decay=float(args.ema_decay),
+            post_warmup_ema=bool(args.post_warmup_ema),
             lr_plr=float(args.lr_plr),
             ft_backbone_dropout=float(args.ft_backbone_dropout),
             evals_per_epoch=int(args.evals_per_epoch),

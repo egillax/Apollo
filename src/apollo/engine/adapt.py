@@ -292,6 +292,14 @@ def build_llrd_optimizer(
         add_mod(clf.v3_q_norm, a_lr, wd=0.0)
         add_mod(clf.v3_hlast_proj, lr_head, wd=weight_decay)
         add_mod(clf.v3_head, lr_head, wd=weight_decay)
+    elif clf.s4_pool is not None:
+        add_mod(clf.s4_pool, a_lr, wd=weight_decay)
+        add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
+        add_mod(clf.s4_ctx_norm, a_lr, wd=0.0)
+        add_mod(clf.s4_hlast_norm, a_lr, wd=0.0)
+        add_mod(clf.s4_q_norm, a_lr, wd=0.0)
+        add_mod(clf.s4_hlast_proj, lr_head, wd=weight_decay)
+        add_mod(clf.s4_head, lr_head, wd=weight_decay)
     else:
         add_mod(clf.ep_pool, a_lr, wd=weight_decay)
         add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
@@ -1277,6 +1285,7 @@ def run_adapt(
         "weight_decay": float(spec.weight_decay),
         "probe_epochs": int(spec.probe_epochs),
         "probe_max_steps": int(spec.probe_max_steps),
+        "probe_patience": (None if spec.probe_patience is None else int(spec.probe_patience)),
         "max_seq_len": int(max_len),
         "n_tr": len(cohort["train"]),
         "n_tu": len(cohort["tuning"]),
@@ -1366,6 +1375,7 @@ def run_adapt(
             ap_epochs = max(1, math.ceil(ap_tot / ap_steps_ep))
         ap_eval_every = max(500, ap_tot // 5) if ap_steps_ep > 1500 else 0
         ap_warm = max(1, int(0.10 * ap_tot))
+        ap_patience = spec.patience if spec.probe_patience is None else int(spec.probe_patience)
 
         best_ap_nll = float("inf")
         best_ap_temp = 1.0
@@ -1382,7 +1392,7 @@ def run_adapt(
             f"[{probe_key.upper()}_START {cohort.name}] "
             f"head_params={sum(p.numel() for p in head_params)} "
             f"epochs={ap_epochs} total_steps={ap_tot} eval_every={ap_eval_every} "
-            f"patience={spec.patience}",
+            f"patience={ap_patience}",
             flush=True,
         )
         ap_tr_loss_sum = 0.0
@@ -1474,7 +1484,8 @@ def run_adapt(
                             for m in head_mods
                         ]
                     else:
-                        ap_no_imp += 1
+                        if ap_step >= ap_warm:
+                            ap_no_imp += 1
                     ap_row: dict[str, Any] = {
                         "stage": probe_key,
                         "cohort": cohort.name,
@@ -1486,7 +1497,7 @@ def run_adapt(
                         "best_tuning_nll": round(float(best_ap_nll), 6),
                         "is_best": bool(improved),
                         "no_improve": int(ap_no_imp),
-                        "patience": int(spec.patience),
+                        "patience": int(ap_patience),
                         "elapsed_s": round(time.perf_counter() - ta0, 2),
                     }
                     ep_logs.append(ap_row)
@@ -1497,7 +1508,9 @@ def run_adapt(
                         ),
                         flush=True,
                     )
-                    if ap_step >= ap_tot or (spec.patience > 0 and ap_no_imp >= spec.patience):
+                    if ap_step >= ap_tot or (
+                        ap_patience > 0 and ap_step >= ap_warm and ap_no_imp >= ap_patience
+                    ):
                         ap_done = True
                         break
             if ap_done:
@@ -1747,11 +1760,18 @@ def run_adapt(
                 ep_opt_step += 1
 
                 if use_ema and ema_shadow is not None:
-                    d_eff = min(spec.ema_decay, (1.0 + gstep) / (10.0 + gstep))
-                    with torch.no_grad():
-                        for k, v in clf.state_dict().items():
-                            if k in ema_shadow:
-                                ema_shadow[k].lerp_(v.detach(), 1.0 - d_eff)
+                    if spec.post_warmup_ema and gstep <= warmup:
+                        with torch.no_grad():
+                            for k, v in clf.state_dict().items():
+                                if k in ema_shadow:
+                                    ema_shadow[k].copy_(v.detach())
+                    else:
+                        ema_step = (gstep - warmup) if spec.post_warmup_ema else gstep
+                        d_eff = min(spec.ema_decay, (1.0 + ema_step) / (10.0 + ema_step))
+                        with torch.no_grad():
+                            for k, v in clf.state_dict().items():
+                                if k in ema_shadow:
+                                    ema_shadow[k].lerp_(v.detach(), 1.0 - d_eff)
 
                 is_final_ft_step = ep == n_epochs and ep_opt_step == ep_opt_total
                 do_eval = (
@@ -1862,6 +1882,7 @@ def run_adapt(
             "steps_run": gstep,
             "l2_sp": float(spec.l2_sp),
             "ema_decay": float(spec.ema_decay),
+            "post_warmup_ema": bool(spec.post_warmup_ema),
             "min_batch_patients": min_bp,
             "calibrated_early_stop": bool(spec.calibrated_early_stop),
             "temp_cal": float(best_temp),

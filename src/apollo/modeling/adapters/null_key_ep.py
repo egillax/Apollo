@@ -343,6 +343,172 @@ class NumericAwareEP(nn.Module):
         return o_ctx, o_num, sink_mass, log_norm
 
 
+class StructuredNullKeyEP(nn.Module):
+    """Unified zero-side-channel Structured Null-Key Efficient Probing (Apollo v4).
+
+    Purely reads backbone representations ``(h, x0)`` with ZERO hand-engineered raw numeric
+    side-channel while retaining every structural advantage validated on both acute ICU and
+    long-horizon primary-care timelines:
+      1. Explicitly preserves ``[PATIENT]`` prefix tokens with exact 0.0 temporal penalty.
+      2. Independent per-query value slices (default ``K=16, d_v=32 -> 512``) + 8 monotonic
+         (spanning chronic ``0.001`` to acute ``2.0``) and 8 log-time band-pass queries over
+         clinical-relative recency ``rel_rec_min = t_last - t_i``.
+      3. Routes ``pred_gap_min`` strictly to the null-sink logit (clean missingness/staleness).
+      4. Emits ``(o_ctx, sink_mass, log_norm)`` so missingness and extreme norms bypass RMSNorm.
+    """
+
+    _BAND_ANCHORS_MIN: tuple[float, ...] = (
+        0.0,
+        240.0,
+        720.0,
+        1440.0,
+        4320.0,
+        10080.0,
+        43200.0,
+        525600.0,
+    )
+
+    def __init__(
+        self,
+        hidden_size: int,
+        *,
+        n_queries: int = 16,
+        d_q: int = 64,
+        d_v: int = 32,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.n_queries = int(n_queries)
+        self.d_q = int(d_q)
+        self.d_v = int(d_v)
+        self.ctx_dim = self.n_queries * self.d_v
+
+        self.norm_h = RMSNorm(hidden_size)
+        self.norm_x0 = RMSNorm(hidden_size)
+        self.k_h_proj = nn.Linear(hidden_size, d_q, bias=False)
+        self.k_x0_proj = nn.Linear(hidden_size, d_q, bias=False)
+        self.v_h_proj = nn.Linear(hidden_size, self.ctx_dim, bias=False)
+        self.v_x0_proj = nn.Linear(hidden_size, self.ctx_dim, bias=False)
+        for lin in (self.k_h_proj, self.k_x0_proj, self.v_h_proj, self.v_x0_proj):
+            nn.init.normal_(lin.weight, mean=0.0, std=0.02)
+
+        self.queries = nn.Parameter(torch.randn(self.n_queries, d_q, dtype=torch.float32) * 0.02)
+
+        n_mono = self.n_queries // 2
+        n_band = self.n_queries - n_mono
+        alpha_parts: list[torch.Tensor] = []
+        beta_parts: list[torch.Tensor] = []
+        mu_parts: list[torch.Tensor] = []
+        if n_mono > 0:
+            alpha_parts.append(
+                torch.logspace(math.log10(0.001), math.log10(2.0), n_mono, dtype=torch.float32)
+            )
+            beta_parts.append(torch.full((n_mono,), 0.002, dtype=torch.float32))
+            mu_parts.append(torch.zeros(n_mono, dtype=torch.float32))
+        if n_band > 0:
+            alpha_parts.append(torch.full((n_band,), 0.01, dtype=torch.float32))
+            beta_parts.append(torch.full((n_band,), 0.15, dtype=torch.float32))
+            ref_log = np.log1p(np.asarray(self._BAND_ANCHORS_MIN, dtype=np.float64))
+            grid = np.interp(
+                np.linspace(0.0, len(ref_log) - 1.0, n_band), np.arange(len(ref_log)), ref_log
+            )
+            mu_parts.append(torch.from_numpy(grid.astype(np.float32)))
+
+        alpha_init = torch.cat(alpha_parts)
+        beta_init = torch.cat(beta_parts)
+        mu_init = torch.cat(mu_parts)
+        self.alpha_raw = nn.Parameter(torch.log(torch.expm1(alpha_init)))
+        self.beta_raw = nn.Parameter(torch.log(torch.expm1(beta_init)))
+        self.band_mu = nn.Parameter(mu_init)
+        self.null_sink_tau = nn.Parameter(torch.full((self.n_queries,), -2.0, dtype=torch.float32))
+        self.gap_sink_raw = nn.Parameter(
+            torch.full((self.n_queries,), math.log(math.expm1(0.05)), dtype=torch.float32)
+        )
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        batch: PackedBatch,
+        x0: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pool packed sequences into ``(o_ctx, sink_mass, log_norm)``."""
+        h_2d = h[0]
+        b_sz = int(batch.last_idx.numel())
+        k_q = self.n_queries
+        dev = h_2d.device
+
+        valid = (batch.doc_id < b_sz) & (batch.code[0] != PAD_ID)
+        v_doc = batch.doc_id[valid]
+        if int(v_doc.numel()) == 0:
+            zero_anchor = h_2d.float().sum() * 0.0
+            if x0 is not None:
+                zero_anchor = zero_anchor + x0[0].float().sum() * 0.0
+            return (
+                torch.zeros((b_sz, self.ctx_dim), device=dev, dtype=torch.float32) + zero_anchor,
+                torch.ones((b_sz, k_q), device=dev, dtype=torch.float32) + zero_anchor,
+                torch.zeros((b_sz, k_q), device=dev, dtype=torch.float32) + zero_anchor,
+            )
+
+        is_pref_v = batch.is_prefix[0, valid]
+        t_m_all = batch.time_min[0].float()
+        t_last = t_m_all[batch.last_idx]
+        rel_rec_min = (t_last[v_doc] - t_m_all[valid]).clamp(min=0.0)
+        rel_rec_min = torch.where(is_pref_v, torch.zeros_like(rel_rec_min), rel_rec_min)
+        log_r = torch.log1p(rel_rec_min)
+        gap_m = (
+            batch.pred_gap_min.float().clamp(min=0.0)
+            if batch.pred_gap_min is not None
+            else torch.zeros(b_sz, device=dev, dtype=torch.float32)
+        )
+        gap_log = torch.log1p(gap_m)
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            h_v = self.norm_h(h_2d[valid].float())
+            k = self.k_h_proj(h_v)
+            v_ctx = self.v_h_proj(h_v)
+            if x0 is not None:
+                x0_v = self.norm_x0(x0[0, valid].float())
+                k = k + self.k_x0_proj(x0_v)
+                v_ctx = v_ctx + self.v_x0_proj(x0_v)
+            v_ctx = v_ctx.view(-1, k_q, self.d_v)
+
+            alpha_w = F.softplus(self.alpha_raw.float())
+            beta_w = F.softplus(self.beta_raw.float())
+            mu = self.band_mu.float().clamp(0.0, 16.0)
+            diff = log_r.unsqueeze(-1) - mu.unsqueeze(0)
+            time_pen = log_r.unsqueeze(-1) * alpha_w.unsqueeze(0) + (
+                diff * diff
+            ) * beta_w.unsqueeze(0)
+            time_pen = time_pen.masked_fill(is_pref_v.unsqueeze(-1), 0.0)
+            scores = (k @ self.queries.float().t()) * (self.d_q**-0.5) - time_pen
+
+            tau = self.null_sink_tau.float().unsqueeze(0) + gap_log.unsqueeze(-1) * F.softplus(
+                self.gap_sink_raw.float()
+            ).unsqueeze(0)
+            with torch.no_grad():
+                m = tau.detach().clone()
+                m.scatter_reduce_(
+                    0,
+                    v_doc.unsqueeze(-1).expand(-1, k_q),
+                    scores.detach(),
+                    reduce="amax",
+                    include_self=True,
+                )
+            w_tok = torch.exp((scores - m[v_doc]).clamp(min=-50.0, max=0.0))
+            w_sink = torch.exp((tau - m).clamp(min=-50.0, max=0.0))
+
+            denom = w_sink + torch.zeros_like(w_sink).index_add(0, v_doc, w_tok)
+            denom_safe = denom.clamp(min=1e-9)
+            attn = w_tok / denom_safe[v_doc]
+            sink_mass = w_sink / denom_safe
+
+            o_ctx = torch.zeros((b_sz, self.ctx_dim), device=dev, dtype=torch.float32).index_add(
+                0, v_doc, (attn.unsqueeze(-1) * v_ctx).reshape(-1, self.ctx_dim)
+            )
+            log_norm = 0.5 * torch.log1p((o_ctx.view(b_sz, k_q, self.d_v) ** 2).sum(dim=-1))
+        return o_ctx, sink_mass, log_norm
+
+
 class ResidualSwiGLUHead(nn.Module):
     """Norm-preserving linear + SwiGLU residual head with near-exact step-0 prior calibration."""
 
@@ -375,8 +541,9 @@ class ResidualSwiGLUHead(nn.Module):
 class DownstreamClassifier(nn.Module):
     """Unified downstream predictor supporting binary and 2-cause competing-risk PE survival.
 
-    Supports ``readout="ep"`` (lean Null-Key EP), ``readout="numeric_ep_v3"`` (dual-stream
-    numeric-aware EP + norm-preserving ResidualSwiGLUHead), and ``readout="linear"``.
+    Supports ``readout="ep"`` (lean Null-Key EP), ``readout="structured_ep"`` (zero-side-channel
+    StructuredNullKeyEP + norm-preserving ResidualSwiGLUHead), ``readout="numeric_ep_v3"``
+    (dual-stream numeric-aware EP + ResidualSwiGLUHead), and ``readout="linear"``.
     Owns its own trainable ``query_time_plr`` (warm-initialized from ``model.time_plr`` when
     present, or trained from scratch alongside the probe head) so baselines without pretrained
     ``time_plr`` (CLMBR-T, MOTOR, CEHR-GPT, Delphi-2M, ETHOS) never receive frozen random noise.
@@ -414,6 +581,12 @@ class DownstreamClassifier(nn.Module):
         self.ep_pool: NullKeyEfficientProbing | None = None
         self.ep_norm: RMSNorm | None = None
         self.ep_head: nn.Linear | None = None
+        self.s4_pool: StructuredNullKeyEP | None = None
+        self.s4_ctx_norm: RMSNorm | None = None
+        self.s4_hlast_norm: RMSNorm | None = None
+        self.s4_hlast_proj: nn.Linear | None = None
+        self.s4_q_norm: RMSNorm | None = None
+        self.s4_head: ResidualSwiGLUHead | None = None
         self.v3_pool: NumericAwareEP | None = None
         self.v3_ctx_norm: RMSNorm | None = None
         self.v3_hlast_norm: RMSNorm | None = None
@@ -421,7 +594,23 @@ class DownstreamClassifier(nn.Module):
         self.v3_q_norm: RMSNorm | None = None
         self.v3_head: ResidualSwiGLUHead | None = None
 
-        if self.readout == "numeric_ep_v3":
+        if self.readout == "structured_ep":
+            self.s4_pool = StructuredNullKeyEP(h_dim, n_queries=n_queries, d_q=attn_dq, d_v=attn_dv)
+            self.s4_ctx_norm = RMSNorm(self.s4_pool.ctx_dim)
+            h_last_dim = min(128, h_dim)
+            self.s4_hlast_norm = RMSNorm(h_dim)
+            self.s4_hlast_proj = nn.Linear(h_dim, h_last_dim, bias=False)
+            nn.init.normal_(self.s4_hlast_proj.weight, mean=0.0, std=0.02)
+            self.s4_q_norm = RMSNorm(time_dim)
+            in_dim = self.s4_pool.ctx_dim + h_last_dim + time_dim + 2 * self.s4_pool.n_queries
+            self.s4_head = ResidualSwiGLUHead(
+                in_dim=in_dim,
+                out_dim=out_dim,
+                hidden_dim=64,
+                dropout=attn_dropout,
+            )
+            bias_target = self.s4_head.w_lin.bias
+        elif self.readout == "numeric_ep_v3":
             self.v3_pool = NumericAwareEP(h_dim, n_queries=n_queries, d_q=attn_dq, d_v=attn_dv)
             self.v3_ctx_norm = RMSNorm(self.v3_pool.ctx_dim)
             h_last_dim = min(128, h_dim)
@@ -471,6 +660,24 @@ class DownstreamClassifier(nn.Module):
 
     def probe_head_modules(self) -> list[nn.Module]:
         """Return trainable readout head modules for frozen probing and caching."""
+        if self.readout == "structured_ep":
+            assert (
+                self.s4_pool is not None
+                and self.s4_ctx_norm is not None
+                and self.s4_hlast_norm is not None
+                and self.s4_hlast_proj is not None
+                and self.s4_q_norm is not None
+                and self.s4_head is not None
+            )
+            return [
+                self.s4_pool,
+                self.query_time_plr,
+                self.s4_ctx_norm,
+                self.s4_hlast_norm,
+                self.s4_hlast_proj,
+                self.s4_q_norm,
+                self.s4_head,
+            ]
         if self.readout == "numeric_ep_v3":
             assert (
                 self.v3_pool is not None
@@ -515,7 +722,22 @@ class DownstreamClassifier(nn.Module):
             )
         c_query = self.query_time_plr(batch.pred_gap_min, batch.pred_age_yrs).float()
 
-        if self.readout == "numeric_ep_v3":
+        if self.readout == "structured_ep":
+            assert (
+                self.s4_pool is not None
+                and self.s4_ctx_norm is not None
+                and self.s4_hlast_norm is not None
+                and self.s4_hlast_proj is not None
+                and self.s4_q_norm is not None
+                and self.s4_head is not None
+            )
+            o_ctx, sink_mass, log_norm = self.s4_pool(h, batch, x0=x0)
+            o_ctx_n = self.s4_ctx_norm(o_ctx)
+            h_last_p = self.s4_hlast_proj(self.s4_hlast_norm(h[0, batch.last_idx].float()))
+            c_q_n = self.s4_q_norm(c_query)
+            z = torch.cat([o_ctx_n, h_last_p, c_q_n, sink_mass, log_norm], dim=-1)
+            out = self.s4_head(z).float()
+        elif self.readout == "numeric_ep_v3":
             assert (
                 self.v3_pool is not None
                 and self.v3_ctx_norm is not None

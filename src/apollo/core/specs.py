@@ -46,7 +46,7 @@ MOTOR_DEFAULT_EDGES_DAYS: tuple[float, ...] = (
 
 SplitName = Literal["train", "tuning", "held_out"]
 TaskType = Literal["binary", "competing_risk"]
-ReadoutType = Literal["efficient_probing", "numeric_ep_v3", "linear", "zeroshot"]
+ReadoutType = Literal["efficient_probing", "structured_ep", "numeric_ep_v3", "linear", "zeroshot"]
 BackboneName = Literal["hybrid_gdn2", "causal_transformer"]
 RecipeName = Literal[
     "unified_v2",
@@ -307,7 +307,7 @@ class AdaptSpec:
 
     task_type: TaskType = "binary"
     mode: Literal["ep_probe", "linear_probe", "ft", "both", "zeroshot"] = "both"
-    readout: Literal["ep", "numeric_ep_v3", "linear"] = "ep"
+    readout: Literal["ep", "structured_ep", "numeric_ep_v3", "linear"] = "ep"
     max_seq_len: int = 4096
     pack_tokens: int = 49152
     eval_pack_tokens: int = 0
@@ -318,6 +318,7 @@ class AdaptSpec:
     ep_use_x0: bool = False
     probe_epochs: int = 5
     probe_max_steps: int = 5000
+    probe_patience: int | None = None
     lr_probe: float = 1e-3
     ft_epochs: int = 2
     ft_max_epochs: int = 3
@@ -332,6 +333,7 @@ class AdaptSpec:
     weight_decay: float = 0.05
     l2_sp: float = 0.0
     ema_decay: float = 0.0
+    post_warmup_ema: bool = False
     ft_backbone_dropout: float = 0.0
     min_batch_patients: int = 0
     evals_per_epoch: int = 0
@@ -356,7 +358,7 @@ class AdaptSpec:
         valid_modes = ("ep_probe", "linear_probe", "ft", "both", "zeroshot")
         if self.mode not in valid_modes:
             raise SpecError(f"Invalid AdaptSpec.mode {self.mode!r}; expected one of {valid_modes}")
-        valid_readouts = ("ep", "numeric_ep_v3", "linear")
+        valid_readouts = ("ep", "structured_ep", "numeric_ep_v3", "linear")
         if self.readout not in valid_readouts:
             raise SpecError(
                 f"Invalid AdaptSpec.readout {self.readout!r}; expected one of {valid_readouts}"
@@ -415,6 +417,8 @@ class AdaptSpec:
             )
         if self.patience < 0:
             raise SpecError(f"patience must be >= 0, got {self.patience}")
+        if self.probe_patience is not None and self.probe_patience < 0:
+            raise SpecError(f"probe_patience must be >= 0 when set, got {self.probe_patience}")
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
