@@ -614,9 +614,11 @@ def ingest_omop(
         y_expr = "COALESCE(p.year_of_birth, 1970)" if "year_of_birth" in pcols else "1970"
         m_expr = "COALESCE(p.month_of_birth, 6)" if "month_of_birth" in pcols else "6"
         d_expr = "COALESCE(p.day_of_birth, 15)" if "day_of_birth" in pcols else "15"
+        # Allow date-shifted de-identified CDMs (e.g., MIMIC-IV shifted years ~2100-2210)
+        # while still guarding make_date() against corrupt sentinel years like 0 or 9999.
         clamped_dob = (
             f"FLOOR(EPOCH(make_date("
-            f"GREATEST(1900, LEAST(2100, TRY_CAST({y_expr} AS INTEGER))), "
+            f"GREATEST(1800, LEAST(2500, TRY_CAST({y_expr} AS INTEGER))), "
             f"GREATEST(1, LEAST(12, TRY_CAST({m_expr} AS INTEGER))), "
             f"GREATEST(1, LEAST(28, TRY_CAST({d_expr} AS INTEGER))))))"
         )

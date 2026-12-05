@@ -123,3 +123,61 @@ def test_ingest_omop_duckdb_and_followup_join(tmp_path: Path) -> None:
     assert len(cohort["held_out"]) == 10
     assert int((cohort["train"].event_type == 1).sum()) > 0
     assert int((cohort["train"].event_type == 2).sum()) > 0
+
+
+def test_ingest_omop_preserves_mimic_shifted_birth_years_gt_2100(tmp_path: Path) -> None:
+    """Date-shifted CDMs (MIMIC-IV year_of_birth > 2100, birth_datetime NULL) keep exact age."""
+    db_path = tmp_path / "mimic_shifted.duckdb"
+    splits_fp = tmp_path / "splits.parquet"
+    con = duckdb.connect(str(db_path))
+    con.execute(
+        """
+        CREATE TABLE person (
+            person_id BIGINT, gender_concept_id INTEGER,
+            year_of_birth INTEGER, month_of_birth INTEGER, day_of_birth INTEGER,
+            birth_datetime TIMESTAMP
+        );
+        CREATE TABLE observation_period (
+            person_id BIGINT, observation_period_start_date DATE, observation_period_end_date DATE
+        );
+        CREATE TABLE condition_occurrence (
+            person_id BIGINT, condition_concept_id INTEGER, condition_start_date DATE
+        );
+        """
+    )
+    split_rows = []
+    for i in range(1, 13):
+        split_rows.append({"subject_id": i, "split": "train"})
+        if i % 2 == 1:
+            # MIMIC-IV style: year_of_birth=2128, birth_datetime=NULL, visit in 2180 -> age ~52
+            con.execute("INSERT INTO person VALUES (?, 8507, 2128, 6, 15, NULL)", [i])
+        else:
+            # Explicit birth_datetime in 2140, visit in 2180 -> age ~40
+            con.execute(
+                "INSERT INTO person VALUES (?, 8532, 2140, 6, 15, TIMESTAMP '2140-06-15 00:00:00')",
+                [i],
+            )
+        con.execute(
+            "INSERT INTO observation_period VALUES (?, DATE '2179-01-01', DATE '2181-12-31')",
+            [i],
+        )
+        con.execute(
+            "INSERT INTO condition_occurrence VALUES (?, 320128, DATE '2180-06-15')",
+            [i],
+        )
+    con.close()
+    pl.DataFrame(split_rows).write_parquet(splits_fp)
+
+    stores = apollo.ingest_omop_duckdb(
+        db_path,
+        tmp_path / "store",
+        subject_splits_path=splits_fp,
+        builder_config=TimelineStoreBuilder(min_patient_count=2, min_numeric_count=2),
+    )
+    tr = stores["train"]
+    for i in range(tr.n_subjects):
+        pid = int(tr.subject_ids[i])
+        item = tr.slice_continuous_v2(i, 0, int(tr.offsets[i + 1] - tr.offsets[i]), max_len=16)
+        age = float(item["age_yrs"][-1])
+        expected = 52.0 if pid % 2 == 1 else 40.0
+        assert abs(age - expected) < 0.25, f"pid={pid}: got age={age:.2f}, expected ~{expected}"
