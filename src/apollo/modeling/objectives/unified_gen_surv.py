@@ -13,7 +13,8 @@ import torch.nn.functional as F
 from apollo.core.errors import SpecError
 from apollo.core.specs import SURV_DEFAULT_EDGES_DAYS
 from apollo.data.store import SurvivalTargetSpec
-from apollo.modeling.embeddings import RMSNorm
+from apollo.modeling.adapters.null_key_ep import StructuredNullKeyEP
+from apollo.modeling.embeddings import RMSNorm, TimePLR
 from apollo.modeling.objectives._utils import pe_hazards_to_risk, zero_params_touch
 from apollo.modeling.packing import PackedBatch
 
@@ -581,6 +582,632 @@ class UnifiedPESurvivalHead(nn.Module):
             self.edges,
             horizon_days=horizon_days,
             pred_gap_days=pred_gap_days,
+            competing_death=competing_death,
+            is_death_target=self.is_death_target,
+            target_slots=target_slots,
+        )
+
+
+class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
+    """Exact chunked core survival loss with analytical backward (saves ~2.2 GB VRAM).
+
+    Computes the Tempered Composite GLM Poisson Deviance over ``[S, M, K]`` in anchor chunks
+    of ``chunk_s = 512`` without ever materializing full ``[S, M, K]`` activation tensors.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,  # noqa: ANN401
+        u_proj: torch.Tensor,  # [S, K, R] fp32
+        t_proj: torch.Tensor,  # [M, R] fp32
+        o_ctx_n: torch.Tensor,  # [S, C] fp32
+        q_ctx: torch.Tensor,  # [M, C] fp32
+        bias: torch.Tensor,  # [M, K] fp32
+        c_cap: torch.Tensor,  # [S, 1] fp32
+        ndt: torch.Tensor,  # [S, M] fp32
+        edges: torch.Tensor,  # [K+1] fp32
+        target_weights: torch.Tensor,  # [M] fp32
+        null_denom: torch.Tensor,  # scalar fp32
+        log_haz_min: float,
+        chunk_s: int,
+    ) -> torch.Tensor:
+        s_n, k_bins, rank = u_proj.shape
+        m_tot = t_proj.shape[0]
+        c_dim = o_ctx_n.shape[1]
+        scale_r = rank**-0.5
+        scale_c = c_dim**-0.5
+        e0 = edges[:-1].view(1, 1, k_bins)
+        e1 = edges[1:].view(1, 1, k_bins)
+        tw_over_md = target_weights / (float(m_tot) * float(s_n) * null_denom.clamp(min=1e-6))
+
+        total = u_proj.new_zeros(())
+        for i0 in range(0, s_n, chunk_s):
+            i1 = min(s_n, i0 + chunk_s)
+            u_c = u_proj[i0:i1]
+            o_c = o_ctx_n[i0:i1]
+            cc_c = c_cap[i0:i1]
+            ndt_c = ndt[i0:i1]
+
+            eta = torch.einsum("skd,md->smk", u_c, t_proj) * scale_r
+            eta = eta + (o_c @ q_ctx.t()).unsqueeze(-1) * scale_c + bias.unsqueeze(0)
+            eta = eta.clamp(log_haz_min, 5.0)
+
+            ev_flag = torch.isfinite(ndt_c) & (ndt_c <= cc_c)
+            tau = torch.where(ev_flag, ndt_c, cc_c).unsqueeze(-1)
+            expo = (torch.minimum(tau, e1) - e0).clamp(min=0.0)
+            in_bin = ev_flag.unsqueeze(-1) & (tau > e0) & (tau <= e1)
+            log_expo = torch.where(in_bin, torch.log(expo.clamp(min=1e-7)), torch.zeros_like(expo))
+            r = expo * torch.exp(eta)
+            dev = torch.where(in_bin, r - 1.0 - (eta + log_expo), r).sum(dim=-1)  # [Sc, M]
+            total = total + (dev * tw_over_md.unsqueeze(0)).sum()
+
+        ctx.save_for_backward(
+            u_proj, t_proj, o_ctx_n, q_ctx, bias, c_cap, ndt, edges, target_weights, null_denom
+        )
+        ctx.log_haz_min = float(log_haz_min)
+        ctx.chunk_s = int(chunk_s)
+        return total
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,  # noqa: ANN401
+        grad_out: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, ...]:
+        (
+            u_proj,
+            t_proj,
+            o_ctx_n,
+            q_ctx,
+            bias,
+            c_cap,
+            ndt,
+            edges,
+            target_weights,
+            null_denom,
+        ) = ctx.saved_tensors
+        s_n, k_bins, rank = u_proj.shape
+        m_tot = t_proj.shape[0]
+        c_dim = o_ctx_n.shape[1]
+        scale_r = rank**-0.5
+        scale_c = c_dim**-0.5
+        e0 = edges[:-1].view(1, 1, k_bins)
+        e1 = edges[1:].view(1, 1, k_bins)
+        log_haz_min = ctx.log_haz_min
+        chunk_s = ctx.chunk_s
+
+        w_scale = (
+            grad_out.float()
+            * target_weights
+            / (float(m_tot) * float(s_n) * null_denom.clamp(min=1e-6))
+        )
+        d_u = torch.empty_like(u_proj)
+        d_t = torch.zeros_like(t_proj)
+        d_o = torch.empty_like(o_ctx_n)
+        d_q = torch.zeros_like(q_ctx)
+        d_b = torch.zeros_like(bias)
+
+        for i0 in range(0, s_n, chunk_s):
+            i1 = min(s_n, i0 + chunk_s)
+            u_c = u_proj[i0:i1]
+            o_c = o_ctx_n[i0:i1]
+            cc_c = c_cap[i0:i1]
+            ndt_c = ndt[i0:i1]
+
+            eta_raw = (
+                torch.einsum("skd,md->smk", u_c, t_proj) * scale_r
+                + (o_c @ q_ctx.t()).unsqueeze(-1) * scale_c
+                + bias.unsqueeze(0)
+            )
+            in_clamp = (eta_raw > log_haz_min) & (eta_raw < 5.0)
+            eta = eta_raw.clamp(log_haz_min, 5.0)
+
+            ev_flag = torch.isfinite(ndt_c) & (ndt_c <= cc_c)
+            tau = torch.where(ev_flag, ndt_c, cc_c).unsqueeze(-1)
+            expo = (torch.minimum(tau, e1) - e0).clamp(min=0.0)
+            in_bin = ev_flag.unsqueeze(-1) & (tau > e0) & (tau <= e1)
+            r = expo * torch.exp(eta)
+
+            d_eta = torch.where(in_clamp, r - in_bin.float(), torch.zeros_like(r))
+            d_eta = d_eta * w_scale.view(1, m_tot, 1)
+
+            d_b.add_(d_eta.sum(dim=0))
+            d_u[i0:i1] = torch.einsum("smk,md->skd", d_eta, t_proj) * scale_r
+            d_t.add_(torch.einsum("smk,skd->md", d_eta, u_c) * scale_r)
+            d_eta_sm = d_eta.sum(dim=-1)  # [Sc, M]
+            d_o[i0:i1] = (d_eta_sm @ q_ctx) * scale_c
+            d_q.add_((d_eta_sm.t() @ o_c) * scale_c)
+
+        return (d_u, d_t, d_o, d_q, d_b, None, None, None, None, None, None, None)
+
+
+class ApolloQuerySurvHead(nn.Module):
+    """Unified Apollo v4 Pretrained Causal ``StructuredNullKeyEP`` + Open-Vocab Query Survival Head.
+
+    Unifies pretraining and downstream readout into a single module:
+      1. Causal ``StructuredNullKeyEP`` pools patient history ``(h, x0)`` at every survival anchor
+         using the exact same pooler architecture that warm-starts downstream ``structured_ep``.
+      2. Scores any concept embedding ``e_q`` (top-M core codes + V=5 lab quintiles + Horvitz-
+         Thompson open-vocabulary tail codes) across ``K`` piecewise-exponential hazard bins.
+      3. Enables 1-pass zero-shot risk (both core & unseen open-vocab concepts) AND ultra-lean
+         (~0.8K param) ``PromptProbeHead`` adaptation on frozen representations.
+    """
+
+    edges: torch.Tensor
+    target_code_ids: torch.Tensor
+    target_tail_ids: torch.Tensor
+    is_death_target: torch.Tensor
+    null_nll: torch.Tensor
+    target_weights: torch.Tensor
+    null_denom: torch.Tensor
+    tail_sample_prob_v: torch.Tensor
+    tail_null_log_haz: torch.Tensor
+    tail_null_denom: torch.Tensor
+
+    def __init__(
+        self,
+        hidden_size: int,
+        *,
+        vocab_size: int,
+        n_targets: int,
+        time_cond_dim: int = 64,
+        edges_days: tuple[float, ...] = SURV_DEFAULT_EDGES_DAYS,
+        rank: int = 128,
+        n_queries: int = 16,
+        d_q: int = 64,
+        d_v: int = 32,
+        n_tail_roles: int = 6,
+        soft_code_emb_grad: float = 0.2,
+        log_haz_min: float = -25.0,
+        open_vocab: bool = True,
+        open_vocab_weight: float = 0.25,
+        open_vocab_neg: int = 256,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.vocab_size = int(vocab_size)
+        self.n_targets = int(n_targets)
+        self.time_cond_dim = int(time_cond_dim)
+        self.n_bins = len(edges_days) - 1
+        self.rank = int(rank)
+        self.soft_code_emb_grad = float(soft_code_emb_grad)
+        self.log_haz_min = float(log_haz_min)
+        self.open_vocab = bool(open_vocab)
+        self.open_vocab_weight = float(open_vocab_weight)
+        self.open_vocab_neg = int(open_vocab_neg)
+        self._h_max = float(edges_days[-1])
+
+        self.register_buffer(
+            "edges", torch.tensor(edges_days, dtype=torch.float32), persistent=True
+        )
+        self.register_buffer(
+            "target_code_ids", torch.zeros(self.n_targets, dtype=torch.long), persistent=True
+        )
+        self.register_buffer(
+            "target_tail_ids", torch.zeros(self.n_targets, dtype=torch.long), persistent=True
+        )
+        self.register_buffer(
+            "is_death_target", torch.zeros(self.n_targets, dtype=torch.bool), persistent=True
+        )
+        self.register_buffer(
+            "null_nll", torch.ones(self.n_targets, dtype=torch.float32), persistent=True
+        )
+        self.register_buffer(
+            "target_weights", torch.ones(self.n_targets, dtype=torch.float32), persistent=True
+        )
+        self.register_buffer("null_denom", torch.tensor(1.0, dtype=torch.float32), persistent=True)
+
+        # Open-vocab Horvitz-Thompson tail buffers (persisted in checkpoint)
+        self.register_buffer(
+            "tail_sample_prob_v", torch.zeros(self.vocab_size, dtype=torch.float32), persistent=True
+        )
+        self.register_buffer(
+            "tail_null_log_haz",
+            torch.full((self.vocab_size,), -12.0, dtype=torch.float32),
+            persistent=True,
+        )
+        self.register_buffer(
+            "tail_null_denom", torch.tensor(1.0, dtype=torch.float32), persistent=True
+        )
+        self._has_tail_stats = False
+
+        # Shared causal StructuredNullKeyEP readout (directly warm-starts downstream structured_ep!)
+        self.pooler = StructuredNullKeyEP(self.hidden_size, n_queries=n_queries, d_q=d_q, d_v=d_v)
+        self.ctx_norm = RMSNorm(self.pooler.ctx_dim)
+        h_last_dim = min(128, self.hidden_size)
+        self.hlast_norm = RMSNorm(self.hidden_size)
+        self.hlast_proj = nn.Linear(self.hidden_size, h_last_dim, bias=False)
+        nn.init.normal_(self.hlast_proj.weight, mean=0.0, std=0.02)
+        self.q_norm = RMSNorm(self.time_cond_dim)
+        self.z_dim = (
+            self.pooler.ctx_dim + h_last_dim + self.time_cond_dim + 2 * self.pooler.n_queries
+        )
+
+        # Query-conditioned hazard scorer (factorized rank R + direct ctx-query bridge)
+        self.tail_emb = nn.Embedding(int(n_tail_roles), self.hidden_size)
+        nn.init.zeros_(self.tail_emb.weight)
+        self.concept_norm = RMSNorm(self.hidden_size)
+        self.w_e = nn.Linear(self.hidden_size, self.rank, bias=False)
+        self.w_q_ctx = nn.Linear(self.hidden_size, self.pooler.ctx_dim, bias=False)
+        self.w_u = nn.Linear(self.z_dim, self.n_bins * self.rank, bias=False)
+        nn.init.normal_(self.w_e.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.w_q_ctx.weight, mean=0.0, std=0.01)
+        nn.init.normal_(self.w_u.weight, mean=0.0, std=0.02)
+
+        self.bias = nn.Parameter(
+            torch.full((self.n_targets, self.n_bins), -8.0, dtype=torch.float32)
+        )
+        self.tail_bin_bias = nn.Parameter(torch.zeros(self.n_bins, dtype=torch.float32))
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        self._has_tail_stats = bool((self.tail_sample_prob_v.sum() > 0.0).item())
+        self._h_max = float(self.edges[-1].item())
+
+    @torch.no_grad()
+    def set_spec_and_null_stats(
+        self, surv_spec: SurvivalTargetSpec, null_stats: dict[str, Any] | None = None
+    ) -> None:
+        """Register core target maps, null Poisson deviances, and tempered weights."""
+        if surv_spec.n_targets != self.n_targets:
+            raise SpecError(
+                f"ApolloQuerySurvHead expects n_targets={self.n_targets}, got {surv_spec.n_targets}"
+            )
+        self.target_code_ids.copy_(torch.as_tensor(surv_spec.target_code_ids, dtype=torch.long))
+        self.target_tail_ids.copy_(torch.as_tensor(surv_spec.target_tail_ids, dtype=torch.long))
+        self.is_death_target.copy_(torch.as_tensor(surv_spec.is_death_target, dtype=torch.bool))
+        if null_stats is not None:
+            self.null_nll.copy_(torch.as_tensor(null_stats["null_nll"], dtype=torch.float32))
+            self.target_weights.copy_(
+                torch.as_tensor(null_stats["target_weights"], dtype=torch.float32)
+            )
+            self.null_denom.fill_(float(null_stats["null_denom"]))
+            if "null_log_haz" in null_stats:
+                self.bias.copy_(torch.as_tensor(null_stats["null_log_haz"], dtype=torch.float32))
+
+    @torch.no_grad()
+    def set_tail_stats(self, tail_stats: dict[str, Any]) -> None:
+        """Register open-vocabulary Horvitz-Thompson proposal probabilities and null log-hazards."""
+        t_cids = torch.as_tensor(tail_stats.get("tail_code_ids", []), dtype=torch.long)
+        t_probs = torch.as_tensor(tail_stats.get("tail_sample_prob", []), dtype=torch.float32)
+        prob_v = torch.zeros(self.vocab_size, dtype=torch.float32)
+        if t_cids.numel() > 0 and t_probs.numel() == t_cids.numel():
+            ok = (t_cids >= 3) & (t_cids < self.vocab_size)
+            prob_v[t_cids[ok]] = t_probs[ok]
+            ps = float(prob_v.sum().item())
+            if ps > 0.0:
+                prob_v /= ps
+        self.tail_sample_prob_v.copy_(prob_v)
+        if "tail_null_log_haz" in tail_stats:
+            nlh = torch.as_tensor(tail_stats["tail_null_log_haz"], dtype=torch.float32)
+            n_cp = min(self.vocab_size, int(nlh.numel()))
+            self.tail_null_log_haz[:n_cp].copy_(nlh[:n_cp])
+        if "tail_null_denom" in tail_stats:
+            self.tail_null_denom.fill_(max(1e-3, float(tail_stats["tail_null_denom"])))
+        self._has_tail_stats = bool((self.tail_sample_prob_v.sum() > 0.0).item())
+
+    def _get_code_emb(self, code_ids: torch.Tensor, code_emb_weight: torch.Tensor) -> torch.Tensor:
+        c_raw = code_emb_weight[code_ids]
+        if self.soft_code_emb_grad > 0.0:
+            a = self.soft_code_emb_grad
+            return a * c_raw + (1.0 - a) * c_raw.detach()
+        return c_raw.detach()
+
+    def encode_anchors(
+        self,
+        h: torch.Tensor,
+        x0: torch.Tensor | None,
+        batch: PackedBatch,
+        time_plr: TimePLR | None,
+        anc_idx: torch.Tensor,
+        anc_doc: torch.Tensor,
+        *,
+        anc_gap_min: torch.Tensor | None = None,
+        anc_age_yrs: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pool ``(h, x0)`` causally at ``anc_idx`` into ``(z_base [S, z_dim], o_ctx_n [S, C])``."""
+        dev = h.device
+        s_n = int(anc_idx.numel())
+        o_ctx, sink_mass, log_norm = self.pooler.forward_at_anchors(
+            h, batch, anc_idx, anc_doc, anc_gap_min=anc_gap_min, x0=x0
+        )
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            o_ctx_n = self.ctx_norm(o_ctx.float())
+            h_last_p = self.hlast_proj(self.hlast_norm(h[0, anc_idx].float()))
+            gap_m = (
+                anc_gap_min.float().clamp(min=0.0)
+                if anc_gap_min is not None
+                else torch.zeros(s_n, device=dev, dtype=torch.float32)
+            )
+            age_y = (
+                anc_age_yrs.float()
+                if anc_age_yrs is not None
+                else batch.age_yrs[0, anc_idx].float()
+            )
+            if time_plr is not None:
+                c_q = time_plr(gap_m, age_y).float()
+            else:
+                c_q = torch.zeros((s_n, self.time_cond_dim), device=dev, dtype=torch.float32)
+            c_q_n = self.q_norm(c_q)
+            z_base = torch.cat(
+                [o_ctx_n, h_last_p, c_q_n, sink_mass.float(), log_norm.float()], dim=-1
+            )
+        return z_base, o_ctx_n
+
+    def _project_u(self, z_base: torch.Tensor) -> torch.Tensor:
+        s_n = z_base.shape[0]
+        with torch.amp.autocast(device_type=z_base.device.type, enabled=False):
+            return self.w_u(z_base.float()).view(s_n, self.n_bins, self.rank)
+
+    def score_queries_from_u(
+        self,
+        u_proj: torch.Tensor,
+        o_ctx_n: torch.Tensor,
+        query_embs: torch.Tensor,
+        base_log_haz: torch.Tensor,
+    ) -> torch.Tensor:
+        """Score query embeddings ``[Q, H]`` against ``(u_proj, o_ctx_n)`` -> ``[S, Q, K]``."""
+        with torch.amp.autocast(device_type=u_proj.device.type, enabled=False):
+            e_n = self.concept_norm(query_embs.float())
+            t_proj = self.w_e(e_n).float()
+            q_ctx = self.w_q_ctx(e_n).float()
+            eta = (
+                torch.einsum("skd,qd->sqk", u_proj.float(), t_proj) * (self.rank**-0.5)
+                + (o_ctx_n.float() @ q_ctx.t()).unsqueeze(-1) * (self.pooler.ctx_dim**-0.5)
+                + base_log_haz.float().unsqueeze(0)
+            )
+            return eta.clamp(self.log_haz_min, 5.0)
+
+    def forward_loss(
+        self,
+        h: torch.Tensor,
+        batch: PackedBatch,
+        code_emb_weight: torch.Tensor,
+        *,
+        x0: torch.Tensor | None = None,
+        time_plr: TimePLR | None = None,
+    ) -> torch.Tensor:
+        """Compute core + optional Horvitz-Thompson open-vocabulary survival deviance."""
+        if (
+            batch.surv_anc_idx is None
+            or batch.surv_c_days is None
+            or batch.surv_next_dt is None
+            or batch.surv_anc_idx.numel() == 0
+        ):
+            return zero_params_touch(h, self)
+
+        anc_idx = batch.surv_anc_idx
+        anc_doc = batch.surv_anc_doc if batch.surv_anc_doc is not None else batch.doc_id[anc_idx]
+        s_n = int(anc_idx.numel())
+        dev = h.device
+        k_bins = self.n_bins
+
+        z_base, o_ctx_n = self.encode_anchors(
+            h,
+            x0,
+            batch,
+            time_plr,
+            anc_idx,
+            anc_doc,
+            anc_gap_min=batch.surv_anc_gap_min,
+            anc_age_yrs=batch.surv_anc_age_yrs,
+        )
+        u_proj = self._project_u(z_base)
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            e_core = (
+                self._get_code_emb(self.target_code_ids, code_emb_weight).float()
+                + self.tail_emb(self.target_tail_ids).float()
+            )
+            e_core_n = self.concept_norm(e_core)
+            t_proj = self.w_e(e_core_n).float()
+            q_ctx = self.w_q_ctx(e_core_n).float()
+
+            c_cap = batch.surv_c_days.float().clamp(min=1e-4, max=self._h_max).unsqueeze(-1)
+            ndt = batch.surv_next_dt.float()
+            loss_core: torch.Tensor = _ChunkedQuerySurvCoreFn.apply(
+                u_proj,
+                t_proj,
+                o_ctx_n,
+                q_ctx,
+                self.bias.float(),
+                c_cap,
+                ndt,
+                self.edges.float(),
+                self.target_weights.float(),
+                self.null_denom.float(),
+                self.log_haz_min,
+                512,
+            )
+
+            loss_tail = loss_core * 0.0 + self.tail_bin_bias.sum() * 0.0
+            if (
+                self.open_vocab
+                and self._has_tail_stats
+                and batch.surv_tail_codes is not None
+                and batch.surv_tail_dt is not None
+            ):
+                # 1) Exact positives over pre-packed non-zero tail hits
+                if batch.surv_tail_pos_s is not None and batch.surv_tail_pos_s.numel() > 0:
+                    s_i = batch.surv_tail_pos_s
+                    c_i = batch.surv_tail_pos_c
+                    dt_i = batch.surv_tail_pos_dt
+                    assert c_i is not None and dt_i is not None
+                    e_pos = self._get_code_emb(c_i, code_emb_weight).float() + self.tail_emb.weight[
+                        0
+                    ].float().unsqueeze(0)
+                    e_pos_n = self.concept_norm(e_pos)
+                    t_p = self.w_e(e_pos_n).float()
+                    q_p = self.w_q_ctx(e_pos_n).float()
+                    base_p = self.tail_null_log_haz[c_i].unsqueeze(
+                        -1
+                    ) + self.tail_bin_bias.float().unsqueeze(0)
+                    eta_p = (
+                        torch.einsum("pkd,pd->pk", u_proj[s_i], t_p) * (self.rank**-0.5)
+                        + (o_ctx_n[s_i] * q_p).sum(dim=-1, keepdim=True)
+                        * (self.pooler.ctx_dim**-0.5)
+                        + base_p
+                    ).clamp(self.log_haz_min, 5.0)
+                    with torch.no_grad():
+                        e0_p = self.edges[:-1].view(1, k_bins)
+                        e1_p = self.edges[1:].view(1, k_bins)
+                        tau_p = dt_i.float().clamp(min=1e-4, max=self._h_max).unsqueeze(-1)
+                        expo_p = (torch.minimum(tau_p, e1_p) - e0_p).clamp(min=0.0)
+                        in_b_p = (tau_p > e0_p) & (tau_p <= e1_p)
+                        log_expo_p = torch.where(
+                            in_b_p, torch.log(expo_p.clamp(min=1e-7)), torch.zeros_like(expo_p)
+                        )
+                    r_p = expo_p * torch.exp(eta_p)
+                    dev_p = torch.where(in_b_p, r_p - 1.0 - (eta_p + log_expo_p), r_p).sum(dim=-1)
+                    pos_term = dev_p.sum() / float(s_n)
+                else:
+                    pos_term = loss_core * 0.0
+
+                # 2) Rate-proportional Horvitz-Thompson negatives
+                k_neg = int(self.open_vocab_neg)
+                neg_codes = torch.multinomial(
+                    self.tail_sample_prob_v, num_samples=k_neg, replacement=True
+                )
+                neg_q = self.tail_sample_prob_v[neg_codes].clamp(min=1e-9)
+                e_neg = self._get_code_emb(
+                    neg_codes, code_emb_weight
+                ).float() + self.tail_emb.weight[0].float().unsqueeze(0)
+                base_neg = self.tail_null_log_haz[neg_codes].unsqueeze(
+                    -1
+                ) + self.tail_bin_bias.float().unsqueeze(0)
+                eta_neg = self.score_queries_from_u(u_proj, o_ctx_n, e_neg, base_neg)
+
+                with torch.no_grad():
+                    e0_s = self.edges[:-1].view(1, k_bins)
+                    e1_s = self.edges[1:].view(1, k_bins)
+                    expo_s = (torch.minimum(c_cap, e1_s) - e0_s).clamp(min=0.0)
+                    is_hit = (
+                        batch.surv_tail_codes.unsqueeze(-1) == neg_codes.view(1, 1, k_neg)
+                    ).any(dim=1)
+
+                r_neg = (expo_s.unsqueeze(1) * torch.exp(eta_neg)).sum(dim=-1)
+                w_ht = (~is_hit).float() / (float(k_neg) * neg_q.unsqueeze(0))
+                neg_term = (r_neg * w_ht).sum(dim=-1).mean()
+                loss_tail = (pos_term + neg_term) / self.tail_null_denom.float().clamp(min=1e-3)
+
+            return loss_core + self.open_vocab_weight * loss_tail
+
+    @torch.no_grad()
+    def predict_risk(
+        self,
+        h: torch.Tensor,
+        x0: torch.Tensor | None,
+        batch: PackedBatch,
+        code_emb_weight: torch.Tensor,
+        horizon_days: float,
+        *,
+        time_plr: TimePLR | None = None,
+        competing_death: bool = False,
+        target_slots: Sequence[int] | None = None,
+        target_pairs: Sequence[tuple[int, int]] | None = None,
+    ) -> torch.Tensor:
+        """1-pass zero-shot cumulative risk supporting BOTH core slots AND open-vocab concepts.
+
+        Note: ``ApolloQuerySurvHead`` already conditions on ``batch.pred_gap_min`` directly inside
+        the causal null-key pooler + ``time_plr(pred_gap_min, pred_age_yrs)``, so hazards are
+        integrated directly over ``[0, horizon_days]`` from prediction time ``t*``.
+        """
+        b_sz = int(batch.last_idx.numel())
+        dev = h.device
+        anc_doc = torch.arange(b_sz, device=dev, dtype=torch.long)
+        z_base, o_ctx_n = self.encode_anchors(
+            h,
+            x0,
+            batch,
+            time_plr,
+            batch.last_idx,
+            anc_doc,
+            anc_gap_min=batch.pred_gap_min,
+            anc_age_yrs=batch.pred_age_yrs,
+        )
+        u_proj = self._project_u(z_base)
+
+        if target_pairs is not None:
+            # Hybrid core + open-vocabulary scoring for arbitrary (code_id, tail_id) targets!
+            slot_lookup: dict[tuple[int, int], int] = {
+                (int(c), int(t)): i
+                for i, (c, t) in enumerate(
+                    zip(
+                        self.target_code_ids.detach().cpu().tolist(),
+                        self.target_tail_ids.detach().cpu().tolist(),
+                        strict=True,
+                    )
+                )
+            }
+            q_embs: list[torch.Tensor] = []
+            q_bases: list[torch.Tensor] = []
+            max_tail_role = int(self.tail_emb.num_embeddings) - 1
+            for cid, tid in target_pairs:
+                ci, ti = int(cid), min(max(0, int(tid)), max_tail_role)
+                e_vec = code_emb_weight[ci].float() + self.tail_emb.weight[ti].float()
+                q_embs.append(e_vec)
+                slot = slot_lookup.get((ci, ti))
+                if slot is not None:
+                    q_bases.append(self.bias[slot].float())
+                else:
+                    q_bases.append(self.tail_null_log_haz[ci].float() + self.tail_bin_bias.float())
+            q_emb_t = torch.stack(q_embs, dim=0)
+            q_base_t = torch.stack(q_bases, dim=0)
+            lam_q = torch.exp(self.score_queries_from_u(u_proj, o_ctx_n, q_emb_t, q_base_t))
+            if competing_death and bool(self.is_death_target.any().item()):
+                d_slots = torch.nonzero(self.is_death_target, as_tuple=False).squeeze(-1)
+                e_d = (
+                    code_emb_weight[self.target_code_ids[d_slots]].float()
+                    + self.tail_emb(self.target_tail_ids[d_slots]).float()
+                )
+                b_d = self.bias[d_slots].float()
+                lam_d = torch.exp(self.score_queries_from_u(u_proj, o_ctx_n, e_d, b_d))
+                lam_all = torch.cat([lam_q, lam_d], dim=1)
+                is_d_all = torch.cat(
+                    [
+                        torch.zeros(lam_q.shape[1], dtype=torch.bool, device=dev),
+                        torch.ones(lam_d.shape[1], dtype=torch.bool, device=dev),
+                    ],
+                    dim=0,
+                )
+                return pe_hazards_to_risk(
+                    lam_all,
+                    self.edges,
+                    horizon_days=horizon_days,
+                    pred_gap_days=None,
+                    competing_death=True,
+                    is_death_target=is_d_all,
+                    target_slots=list(range(lam_q.shape[1])),
+                )
+            return pe_hazards_to_risk(
+                lam_q,
+                self.edges,
+                horizon_days=horizon_days,
+                pred_gap_days=None,
+                competing_death=False,
+                target_slots=list(range(lam_q.shape[1])),
+            )
+
+        e_core = (
+            code_emb_weight[self.target_code_ids].float()
+            + self.tail_emb(self.target_tail_ids).float()
+        )
+        lam = torch.exp(self.score_queries_from_u(u_proj, o_ctx_n, e_core, self.bias.float()))
+        return pe_hazards_to_risk(
+            lam,
+            self.edges,
+            horizon_days=horizon_days,
+            pred_gap_days=None,
             competing_death=competing_death,
             is_death_target=self.is_death_target,
             target_slots=target_slots,

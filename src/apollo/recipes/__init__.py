@@ -12,11 +12,12 @@ from apollo.recipes.delphi import Delphi2M
 from apollo.recipes.ethos import ETHOS, MEICAR
 from apollo.recipes.every_query import EveryQuery
 from apollo.recipes.motor import MOTOR
-from apollo.recipes.unified_v2 import UnifiedV2, UnifiedV3
+from apollo.recipes.unified_v2 import UnifiedV2, UnifiedV3, UnifiedV4
 
 RECIPE_REGISTRY: dict[str, type[Any]] = {
     "unified_v2": UnifiedV2,
     "unified_v3": UnifiedV3,
+    "unified_v4": UnifiedV4,
     "clmbr_t": CLMBRT,
     "motor": MOTOR,
     "cehr_gpt": CEHRGPT,
@@ -48,5 +49,6 @@ __all__ = [
     "EveryQuery",
     "UnifiedV2",
     "UnifiedV3",
+    "UnifiedV4",
     "get_recipe",
 ]

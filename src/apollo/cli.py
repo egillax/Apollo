@@ -151,6 +151,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pt.add_argument("--prefix-exempt-alibi", action="store_true")
     p_pt.add_argument("--obj-num-v3", action="store_true")
     p_pt.add_argument("--surv-rollup-ontology", action="store_true")
+    p_pt.add_argument("--query-surv", action="store_true")
+    p_pt.add_argument("--snapshot-tokens", type=str, default="")
     p_pt.add_argument("--target-tokens", type=int, default=1_200_000_000)
     p_pt.add_argument("--max-seq-len", type=int, default=2048)
     p_pt.add_argument("--pack-tokens", type=int, default=32768)
@@ -174,12 +176,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--task-type", choices=("binary", "competing_risk"), default="binary")
     p_ad.add_argument("--mode", choices=_ADAPT_MODES, default="both")
     p_ad.add_argument(
-        "--readout", choices=("ep", "structured_ep", "numeric_ep_v3", "linear"), default="ep"
+        "--readout",
+        choices=("ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"),
+        default="ep",
     )
     p_ad.add_argument("--n-queries", type=int, default=None)
     p_ad.add_argument("--attn-dq", type=int, default=None)
     p_ad.add_argument("--attn-dv", type=int, default=None)
     p_ad.add_argument("--ep-use-x0", action="store_true")
+    p_ad.add_argument("--no-warmstart-ep", action="store_true")
+    p_ad.add_argument("--warmstart-pool-lr-mult", type=float, default=0.1)
+    p_ad.add_argument("--warmstart-head-warmup-frac", type=float, default=0.15)
     p_ad.add_argument("--probe-patience", type=int, default=None)
     p_ad.add_argument("--calibrated-early-stop", action="store_true")
     p_ad.add_argument("--l2-sp", type=float, default=0.0)
@@ -240,12 +247,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--task-type", choices=("binary", "competing_risk"), default="binary")
     p_bm.add_argument("--mode", choices=_ADAPT_MODES, default="ep_probe")
     p_bm.add_argument(
-        "--readout", choices=("ep", "structured_ep", "numeric_ep_v3", "linear"), default="ep"
+        "--readout",
+        choices=("ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"),
+        default="ep",
     )
     p_bm.add_argument("--n-queries", type=int, default=None)
     p_bm.add_argument("--attn-dq", type=int, default=None)
     p_bm.add_argument("--attn-dv", type=int, default=None)
     p_bm.add_argument("--ep-use-x0", action="store_true")
+    p_bm.add_argument("--no-warmstart-ep", action="store_true")
+    p_bm.add_argument("--warmstart-pool-lr-mult", type=float, default=0.1)
+    p_bm.add_argument("--warmstart-head-warmup-frac", type=float, default=0.15)
     p_bm.add_argument("--probe-patience", type=int, default=None)
     p_bm.add_argument("--calibrated-early-stop", action="store_true")
     p_bm.add_argument("--l2-sp", type=float, default=0.0)
@@ -347,13 +359,17 @@ def main(argv: list[str] | None = None) -> int:
                 args.surv_rollup_ontology,
             ]
         )
-        if v3_flags_used and args.recipe not in ("unified_v2", "unified_v3"):
+        if v3_flags_used and args.recipe not in ("unified_v2", "unified_v3", "unified_v4"):
             raise SpecError(
                 f"v3 architecture flags (--v3-all/--ct-gdn2/--gdn-expand-v/--deep-x0-bridge/"
                 f"--prefix-exempt-alibi/--obj-num-v3/--surv-rollup-ontology) are only supported "
-                f"for 'unified_v2' and 'unified_v3', got --recipe {args.recipe!r}"
+                f"for 'unified_v2', 'unified_v3', and 'unified_v4', got --recipe {args.recipe!r}"
             )
-        if args.recipe in ("unified_v2", "unified_v3"):
+        if args.query_surv and args.recipe not in ("unified_v2", "unified_v3", "unified_v4"):
+            raise SpecError(
+                f"--query-surv is only supported for unified_v2/v3/v4, got --recipe {args.recipe!r}"
+            )
+        if args.recipe in ("unified_v2", "unified_v3", "unified_v4"):
             if args.v3_all:
                 rec_kw.update(
                     {
@@ -382,7 +398,15 @@ def main(argv: list[str] | None = None) -> int:
                     rec_kw["use_obj_num_v3"] = True
             if args.surv_rollup_ontology:
                 rec_kw["surv_rollup_ontology"] = True
-        recipe = get_recipe(args.recipe, **rec_kw)
+        if args.query_surv and args.recipe != "unified_v4":
+            recipe = get_recipe("unified_v4", **rec_kw)
+        else:
+            recipe = get_recipe(args.recipe, **rec_kw)
+        snap_toks = (
+            tuple(int(x.strip()) for x in args.snapshot_tokens.split(",") if x.strip())
+            if args.snapshot_tokens
+            else ()
+        )
         pt_spec = PretrainSpec(
             max_seq_len=args.max_seq_len,
             pack_tokens=args.pack_tokens,
@@ -393,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
             surv_code_targets=args.surv_code_targets,
             surv_lab_targets=args.surv_lab_targets,
             surv_max_anchors_pack=args.surv_max_anchors_pack,
+            snapshot_tokens=snap_toks,
             num_workers=args.num_workers,
             compile_flex=not args.no_compile,
             seed=args.seed,
@@ -419,11 +444,17 @@ def main(argv: list[str] | None = None) -> int:
         ad_spec = AdaptSpec(
             task_type=cast(TaskType, args.task_type),
             mode=cast(Literal["ep_probe", "linear_probe", "ft", "both", "zeroshot"], args.mode),
-            readout=cast(Literal["ep", "structured_ep", "numeric_ep_v3", "linear"], args.readout),
+            readout=cast(
+                Literal["ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"],
+                args.readout,
+            ),
             n_queries=n_q,
             attn_dq=d_q,
             attn_dv=d_v,
             ep_use_x0=bool(args.ep_use_x0),
+            warmstart_ep=not bool(args.no_warmstart_ep),
+            warmstart_pool_lr_mult=float(args.warmstart_pool_lr_mult),
+            warmstart_head_warmup_frac=float(args.warmstart_head_warmup_frac),
             probe_patience=(None if args.probe_patience is None else int(args.probe_patience)),
             calibrated_early_stop=bool(args.calibrated_early_stop),
             l2_sp=float(args.l2_sp),
@@ -511,11 +542,17 @@ def main(argv: list[str] | None = None) -> int:
         ad_spec = AdaptSpec(
             task_type=cast(TaskType, args.task_type),
             mode=cast(Literal["ep_probe", "linear_probe", "ft", "both", "zeroshot"], args.mode),
-            readout=cast(Literal["ep", "structured_ep", "numeric_ep_v3", "linear"], args.readout),
+            readout=cast(
+                Literal["ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"],
+                args.readout,
+            ),
             n_queries=n_q,
             attn_dq=d_q,
             attn_dv=d_v,
             ep_use_x0=bool(args.ep_use_x0),
+            warmstart_ep=not bool(args.no_warmstart_ep),
+            warmstart_pool_lr_mult=float(args.warmstart_pool_lr_mult),
+            warmstart_head_warmup_frac=float(args.warmstart_head_warmup_frac),
             probe_patience=(None if args.probe_patience is None else int(args.probe_patience)),
             calibrated_early_stop=bool(args.calibrated_early_stop),
             l2_sp=float(args.l2_sp),

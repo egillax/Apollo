@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -10,11 +11,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 from numpy.typing import NDArray
 
-from apollo.core.errors import DataError
+from apollo._kernels.triton_pooler import can_use_triton_pooler, causal_null_key_pool_triton
+from apollo.core.errors import DataError, SpecError
 from apollo.core.specs import PAD_ID, TaskType
 from apollo.modeling.embeddings import RMSNorm, TimePLR
 from apollo.modeling.packing import PackedBatch
-from apollo.modeling.registry import FoundationModel
+
+if TYPE_CHECKING:
+    from apollo.modeling.registry import FoundationModel
 
 
 class NullKeyEfficientProbing(nn.Module):
@@ -437,6 +441,46 @@ class StructuredNullKeyEP(nn.Module):
         k_q = self.n_queries
         dev = h_2d.device
 
+        # Fast Triton path on CUDA (unique_doc=True => zero-atomic backward, zero syncs)
+        if can_use_triton_pooler(h, self.d_v) and batch.real_tot > 0:
+            rt = int(batch.real_tot)
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                h_v = self.norm_h(h_2d[:rt].float())
+                k = self.k_h_proj(h_v).float()
+                v_ctx = self.v_h_proj(h_v).float()
+                if x0 is not None:
+                    x0_v = self.norm_x0(x0[0, :rt].float())
+                    k = k + self.k_x0_proj(x0_v).float()
+                    v_ctx = v_ctx + self.v_x0_proj(x0_v).float()
+                v_ctx = v_ctx.view(rt, k_q, self.d_v)
+                content_scores = (k @ self.queries.float().t()) * (self.d_q**-0.5)
+                t_all = batch.time_min[0, :rt].float()
+                valid_rt = (batch.doc_id[:rt] < b_sz) & (batch.code[0, :rt] != PAD_ID)
+                gap_m = (
+                    batch.pred_gap_min.float().clamp(min=0.0)
+                    if batch.pred_gap_min is not None
+                    else torch.zeros(b_sz, device=dev, dtype=torch.float32)
+                )
+                tau_doc = self.null_sink_tau.float().unsqueeze(0) + torch.log1p(gap_m).unsqueeze(
+                    -1
+                ) * F.softplus(self.gap_sink_raw.float()).unsqueeze(0)
+                anc_doc = torch.arange(b_sz, device=dev, dtype=torch.long)
+                return causal_null_key_pool_triton(
+                    content_scores,
+                    v_ctx,
+                    t_all,
+                    batch.is_prefix[0, :rt],
+                    valid_rt,
+                    batch.cu_seqlens,
+                    batch.last_idx,
+                    anc_doc,
+                    tau_doc,
+                    F.softplus(self.alpha_raw.float()),
+                    F.softplus(self.beta_raw.float()),
+                    self.band_mu.float().clamp(0.0, 16.0),
+                    unique_doc=True,
+                )
+
         valid = (batch.doc_id < b_sz) & (batch.code[0] != PAD_ID)
         v_doc = batch.doc_id[valid]
         if int(v_doc.numel()) == 0:
@@ -494,11 +538,11 @@ class StructuredNullKeyEP(nn.Module):
                     reduce="amax",
                     include_self=True,
                 )
-            w_tok = torch.exp((scores - m[v_doc]).clamp(min=-50.0, max=0.0))
-            w_sink = torch.exp((tau - m).clamp(min=-50.0, max=0.0))
+            w_tok = torch.exp((scores - m[v_doc]).clamp(min=-80.0, max=0.0))
+            w_sink = torch.exp((tau - m).clamp(min=-80.0, max=0.0))
 
             denom = w_sink + torch.zeros_like(w_sink).index_add(0, v_doc, w_tok)
-            denom_safe = denom.clamp(min=1e-9)
+            denom_safe = denom.clamp(min=1e-12)
             attn = w_tok / denom_safe[v_doc]
             sink_mass = w_sink / denom_safe
 
@@ -507,6 +551,200 @@ class StructuredNullKeyEP(nn.Module):
             )
             log_norm = 0.5 * torch.log1p((o_ctx.view(b_sz, k_q, self.d_v) ** 2).sum(dim=-1))
         return o_ctx, sink_mass, log_norm
+
+    def forward_at_anchors(
+        self,
+        h: torch.Tensor,
+        batch: PackedBatch,
+        anc_idx: torch.Tensor,
+        anc_doc: torch.Tensor,
+        *,
+        anc_gap_min: torch.Tensor | None = None,
+        x0: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Strictly causal multi-anchor pooling (exact match to ``forward()`` at ``last_idx``)."""
+        s_n = int(anc_idx.numel())
+        b_sz = int(batch.last_idx.numel())
+        dev = h.device
+        k_q = self.n_queries
+        zero_anchor = h.float().sum() * 0.0 + (x0.float().sum() * 0.0 if x0 is not None else 0.0)
+        if s_n == 0:
+            return (
+                torch.zeros((0, self.ctx_dim), device=dev, dtype=torch.float32) + zero_anchor,
+                torch.ones((0, k_q), device=dev, dtype=torch.float32) + zero_anchor,
+                torch.zeros((0, k_q), device=dev, dtype=torch.float32) + zero_anchor,
+            )
+
+        # Fast Fused Triton Causal Null-Key Pooling path on CUDA
+        if can_use_triton_pooler(h, self.d_v) and batch.real_tot > 0:
+            rt = int(batch.real_tot)
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                h_n = self.norm_h(h[0, :rt].float())
+                k_t = self.k_h_proj(h_n).float()
+                v_ctx = self.v_h_proj(h_n).float()
+                if x0 is not None:
+                    x0_n = self.norm_x0(x0[0, :rt].float())
+                    k_t = k_t + self.k_x0_proj(x0_n).float()
+                    v_ctx = v_ctx + self.v_x0_proj(x0_n).float()
+                v_ctx = v_ctx.view(rt, k_q, self.d_v)
+                content_scores = (k_t @ self.queries.float().t()) * (self.d_q**-0.5)
+                t_all = batch.time_min[0, :rt].float()
+                valid_rt = (batch.doc_id[:rt] < b_sz) & (batch.code[0, :rt] != PAD_ID)
+                gap_all = (
+                    anc_gap_min.float().clamp(min=0.0)
+                    if anc_gap_min is not None
+                    else torch.zeros(s_n, device=dev, dtype=torch.float32)
+                )
+                tau_s = self.null_sink_tau.float().unsqueeze(0) + torch.log1p(gap_all).unsqueeze(
+                    -1
+                ) * F.softplus(self.gap_sink_raw.float()).unsqueeze(0)
+                return causal_null_key_pool_triton(
+                    content_scores,
+                    v_ctx,
+                    t_all,
+                    batch.is_prefix[0, :rt],
+                    valid_rt,
+                    batch.cu_seqlens,
+                    anc_idx,
+                    anc_doc,
+                    tau_s,
+                    F.softplus(self.alpha_raw.float()),
+                    F.softplus(self.beta_raw.float()),
+                    self.band_mu.float().clamp(0.0, 16.0),
+                    unique_doc=False,
+                )
+
+        # Exact PyTorch fallback (CPU or non-power-of-2 d_v)
+        valid = (batch.doc_id < b_sz) & (batch.code[0] != PAD_ID)
+        v_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+        if int(v_idx.numel()) == 0:
+            return (
+                torch.zeros((s_n, self.ctx_dim), device=dev, dtype=torch.float32) + zero_anchor,
+                torch.ones((s_n, k_q), device=dev, dtype=torch.float32) + zero_anchor,
+                torch.zeros((s_n, k_q), device=dev, dtype=torch.float32) + zero_anchor,
+            )
+
+        v_doc = batch.doc_id[v_idx]
+        t_all = batch.time_min[0].float()
+        is_pref_all = batch.is_prefix[0]
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            h_n = self.norm_h(h[0, v_idx].float())
+            k_t = self.k_h_proj(h_n).float()
+            v_ctx = self.v_h_proj(h_n).float()
+            if x0 is not None:
+                x0_n = self.norm_x0(x0[0, v_idx].float())
+                k_t = k_t + self.k_x0_proj(x0_n).float()
+                v_ctx = v_ctx + self.v_x0_proj(x0_n).float()
+            v_ctx = v_ctx.view(-1, k_q, self.d_v)
+            content_scores = (k_t @ self.queries.float().t()) * (self.d_q**-0.5)
+
+            alpha_w = F.softplus(self.alpha_raw.float())
+            beta_w = F.softplus(self.beta_raw.float())
+            mu = self.band_mu.float().clamp(0.0, 16.0)
+            gap_all = (
+                anc_gap_min.float().clamp(min=0.0)
+                if anc_gap_min is not None
+                else torch.zeros(s_n, device=dev, dtype=torch.float32)
+            )
+            tau_all = self.null_sink_tau.float().unsqueeze(0) + torch.log1p(gap_all).unsqueeze(
+                -1
+            ) * F.softplus(self.gap_sink_raw.float()).unsqueeze(0)
+
+            o_out = torch.zeros((s_n, self.ctx_dim), device=dev, dtype=torch.float32)
+            sink_out = torch.ones((s_n, k_q), device=dev, dtype=torch.float32)
+
+            # Group anchors into per-document rank slots to vectorize across documents
+            doc_counts = torch.bincount(anc_doc, minlength=b_sz)
+            max_slots = int(doc_counts.max().item()) if int(doc_counts.numel()) > 0 else 0
+            order = torch.argsort(anc_doc, stable=True)
+            sorted_doc = anc_doc[order]
+            slot_in_doc = torch.empty_like(order)
+            cum_doc = torch.cumsum(doc_counts, dim=0)
+            starts = cum_doc - doc_counts
+            slot_in_doc[order] = (
+                torch.arange(s_n, device=dev, dtype=torch.long) - starts[sorted_doc]
+            )
+
+            for r in range(max_slots):
+                sel_s = torch.nonzero(slot_in_doc == r, as_tuple=False).squeeze(-1)
+                if int(sel_s.numel()) == 0:
+                    continue
+                d_r = anc_doc[sel_s]
+                pos_r = anc_idx[sel_s]
+                doc_to_s = torch.full((b_sz,), -1, device=dev, dtype=torch.long)
+                doc_to_s[d_r] = sel_s
+                tok_s = doc_to_s[v_doc]
+                ok = (tok_s >= 0) & (v_idx <= pos_r[torch.clamp(tok_s, min=0)])
+                if not bool(ok.any()):
+                    continue
+                s_ok = tok_s[ok]
+                t_anc_ok = t_all[anc_idx[s_ok]]
+                rel_rec = (t_anc_ok - t_all[v_idx[ok]]).clamp(min=0.0)
+                is_p_ok = is_pref_all[v_idx[ok]]
+                rel_rec = torch.where(is_p_ok, torch.zeros_like(rel_rec), rel_rec)
+                log_r = torch.log1p(rel_rec)
+                diff = log_r.unsqueeze(-1) - mu.unsqueeze(0)
+                time_pen = log_r.unsqueeze(-1) * alpha_w.unsqueeze(0) + (
+                    diff * diff
+                ) * beta_w.unsqueeze(0)
+                time_pen = time_pen.masked_fill(is_p_ok.unsqueeze(-1), 0.0)
+                sc = content_scores[ok] - time_pen
+
+                # Local dense index 0..len(sel_s)-1
+                inv_s = torch.full((s_n,), -1, device=dev, dtype=torch.long)
+                inv_s[sel_s] = torch.arange(int(sel_s.numel()), device=dev, dtype=torch.long)
+                loc_s = inv_s[s_ok]
+                tau_r = tau_all[sel_s]
+                with torch.no_grad():
+                    m_r = tau_r.detach().clone()
+                    m_r.scatter_reduce_(
+                        0,
+                        loc_s.unsqueeze(-1).expand(-1, k_q),
+                        sc.detach(),
+                        reduce="amax",
+                        include_self=True,
+                    )
+                w_tok = torch.exp((sc - m_r[loc_s]).clamp(min=-80.0, max=0.0))
+                w_sink = torch.exp((tau_r - m_r).clamp(min=-80.0, max=0.0))
+                denom = (w_sink + torch.zeros_like(w_sink).index_add(0, loc_s, w_tok)).clamp(
+                    min=1e-12
+                )
+                attn = w_tok / denom[loc_s]
+                o_r = torch.zeros(
+                    (int(sel_s.numel()), self.ctx_dim), device=dev, dtype=torch.float32
+                ).index_add(0, loc_s, (attn.unsqueeze(-1) * v_ctx[ok]).reshape(-1, self.ctx_dim))
+                o_out[sel_s] = o_r
+                sink_out[sel_s] = w_sink / denom
+
+            log_norm = 0.5 * torch.log1p((o_out.view(s_n, k_q, self.d_v) ** 2).sum(dim=-1))
+        return o_out, sink_out, log_norm
+
+
+class PromptProbeHead(nn.Module):
+    """Ultra-lean (~0.8K params) learned virtual-concept query for ``ApolloQuerySurvHead``.
+
+    Learns a single query embedding ``e_task in R^H`` plus a linear bin mixer ``K -> out_dim``
+    over the frozen pretrained ``ApolloQuerySurvHead`` log-hazard vector. Supports both binary
+    classification (``out_dim=1``) and 2-cause competing-risk PE survival (``out_dim=2*K_task``).
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        *,
+        n_surv_bins_pretrain: int,
+        out_dim: int = 1,
+        prior_logit: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.n_surv_bins_pretrain = int(n_surv_bins_pretrain)
+        self.out_dim = int(out_dim)
+        self.prompt_emb = nn.Parameter(torch.randn(1, self.hidden_size, dtype=torch.float32) * 0.02)
+        self.bin_mix = nn.Linear(self.n_surv_bins_pretrain, self.out_dim, bias=True)
+        nn.init.normal_(self.bin_mix.weight, mean=0.0, std=0.05)
+        with torch.no_grad():
+            self.bin_mix.bias.fill_(float(prior_logit))
 
 
 class ResidualSwiGLUHead(nn.Module):
@@ -563,6 +801,7 @@ class DownstreamClassifier(nn.Module):
         n_surv_bins: int = 6,
         init_log_haz: NDArray[np.float64] | None = None,
         readout: str = "ep",
+        warmstart_ep: bool = True,
     ) -> None:
         super().__init__()
         self.model = model
@@ -593,8 +832,26 @@ class DownstreamClassifier(nn.Module):
         self.v3_hlast_proj: nn.Linear | None = None
         self.v3_q_norm: RMSNorm | None = None
         self.v3_head: ResidualSwiGLUHead | None = None
+        self.prompt_head: PromptProbeHead | None = None
+        self.warmstarted_from_query_surv: bool = False
 
-        if self.readout == "structured_ep":
+        from apollo.modeling.objectives.unified_gen_surv import ApolloQuerySurvHead
+
+        surv_head = getattr(model, "surv_head", None)
+        if self.readout == "prompt_probe":
+            if not isinstance(surv_head, ApolloQuerySurvHead):
+                raise SpecError(
+                    "readout='prompt_probe' requires a checkpoint pretrained with "
+                    "use_query_surv=True (ApolloQuerySurvHead / unified_v4)"
+                )
+            self.prompt_head = PromptProbeHead(
+                h_dim,
+                n_surv_bins_pretrain=surv_head.n_bins,
+                out_dim=out_dim,
+                prior_logit=prior_logit,
+            )
+            bias_target = self.prompt_head.bin_mix.bias
+        elif self.readout == "structured_ep":
             self.s4_pool = StructuredNullKeyEP(h_dim, n_queries=n_queries, d_q=attn_dq, d_v=attn_dv)
             self.s4_ctx_norm = RMSNorm(self.s4_pool.ctx_dim)
             h_last_dim = min(128, h_dim)
@@ -609,6 +866,20 @@ class DownstreamClassifier(nn.Module):
                 hidden_dim=64,
                 dropout=attn_dropout,
             )
+            if (
+                warmstart_ep
+                and isinstance(surv_head, ApolloQuerySurvHead)
+                and surv_head.pooler.n_queries == self.s4_pool.n_queries
+                and surv_head.pooler.d_q == self.s4_pool.d_q
+                and surv_head.pooler.d_v == self.s4_pool.d_v
+                and surv_head.time_cond_dim == time_dim
+            ):
+                self.s4_pool.load_state_dict(surv_head.pooler.state_dict(), strict=True)
+                self.s4_ctx_norm.load_state_dict(surv_head.ctx_norm.state_dict(), strict=True)
+                self.s4_hlast_norm.load_state_dict(surv_head.hlast_norm.state_dict(), strict=True)
+                self.s4_hlast_proj.load_state_dict(surv_head.hlast_proj.state_dict(), strict=True)
+                self.s4_q_norm.load_state_dict(surv_head.q_norm.state_dict(), strict=True)
+                self.warmstarted_from_query_surv = True
             bias_target = self.s4_head.w_lin.bias
         elif self.readout == "numeric_ep_v3":
             self.v3_pool = NumericAwareEP(h_dim, n_queries=n_queries, d_q=attn_dq, d_v=attn_dv)
@@ -658,8 +929,31 @@ class DownstreamClassifier(nn.Module):
             else:
                 bias_target.fill_(-8.0)
 
+    def warmstart_pool_modules(self) -> list[nn.Module]:
+        """Return pretrained pooler modules warm-started from ``ApolloQuerySurvHead``."""
+        if self.readout == "structured_ep" and self.warmstarted_from_query_surv:
+            assert (
+                self.s4_pool is not None
+                and self.s4_ctx_norm is not None
+                and self.s4_hlast_norm is not None
+                and self.s4_hlast_proj is not None
+                and self.s4_q_norm is not None
+            )
+            return [
+                self.s4_pool,
+                self.query_time_plr,
+                self.s4_ctx_norm,
+                self.s4_hlast_norm,
+                self.s4_hlast_proj,
+                self.s4_q_norm,
+            ]
+        return []
+
     def probe_head_modules(self) -> list[nn.Module]:
         """Return trainable readout head modules for frozen probing and caching."""
+        if self.readout == "prompt_probe":
+            assert self.prompt_head is not None
+            return [self.prompt_head]
         if self.readout == "structured_ep":
             assert (
                 self.s4_pool is not None
@@ -722,7 +1016,44 @@ class DownstreamClassifier(nn.Module):
             )
         c_query = self.query_time_plr(batch.pred_gap_min, batch.pred_age_yrs).float()
 
-        if self.readout == "structured_ep":
+        if self.readout == "prompt_probe":
+            from apollo.modeling.objectives.unified_gen_surv import ApolloQuerySurvHead
+
+            surv_head = getattr(self.model, "surv_head", None)
+            assert self.prompt_head is not None and isinstance(surv_head, ApolloQuerySurvHead)
+            b_sz = int(batch.last_idx.numel())
+            anc_doc = torch.arange(b_sz, device=dev, dtype=torch.long)
+            if frozen_backbone:
+                with torch.no_grad():
+                    z_base, o_ctx_n = surv_head.encode_anchors(
+                        h,
+                        x0,
+                        batch,
+                        self.query_time_plr,
+                        batch.last_idx,
+                        anc_doc,
+                        anc_gap_min=batch.pred_gap_min,
+                        anc_age_yrs=batch.pred_age_yrs,
+                    )
+                    u_proj = surv_head._project_u(z_base)
+            else:
+                z_base, o_ctx_n = surv_head.encode_anchors(
+                    h,
+                    x0,
+                    batch,
+                    self.query_time_plr,
+                    batch.last_idx,
+                    anc_doc,
+                    anc_gap_min=batch.pred_gap_min,
+                    anc_age_yrs=batch.pred_age_yrs,
+                )
+                u_proj = surv_head._project_u(z_base)
+            zeros_base = torch.zeros((1, surv_head.n_bins), device=dev, dtype=torch.float32)
+            eta_q = surv_head.score_queries_from_u(
+                u_proj, o_ctx_n, self.prompt_head.prompt_emb, zeros_base
+            )[:, 0, :]
+            out = self.prompt_head.bin_mix(eta_q.float()).float()
+        elif self.readout == "structured_ep":
             assert (
                 self.s4_pool is not None
                 and self.s4_ctx_norm is not None

@@ -38,8 +38,17 @@ class PackedBatch:
     pred_gap_min: torch.Tensor | None = None  # [B] float32
     pred_age_yrs: torch.Tensor | None = None  # [B] float32
     surv_anc_idx: torch.Tensor | None = None  # [S] long
+    surv_anc_doc: torch.Tensor | None = None  # [S] long
     surv_c_days: torch.Tensor | None = None  # [S] float32
     surv_next_dt: torch.Tensor | None = None  # [S, M] float32
+    surv_anc_gap_min: torch.Tensor | None = None  # [S] float32
+    surv_anc_age_yrs: torch.Tensor | None = None  # [S] float32
+    surv_tail_codes: torch.Tensor | None = None  # [S, P] long
+    surv_tail_dt: torch.Tensor | None = None  # [S, P] float32
+    surv_tail_pos_s: torch.Tensor | None = None  # [N_pos] long (pre-packed nonzero tail indices)
+    surv_tail_pos_c: torch.Tensor | None = None  # [N_pos] long
+    surv_tail_pos_dt: torch.Tensor | None = None  # [N_pos] float32
+    real_tot: int = 0
     # Optional Delphi-2M exact age-in-days tensors
     age_days: torch.Tensor | None = None  # [1, T] float32
     # Optional EveryQuery conditional query batch tensors
@@ -74,6 +83,54 @@ class PackedBatch:
                     "(zero-length segments forbidden)"
                 )
 
+    def pin_memory(self) -> PackedBatch:
+        """Pin all CPU tensor fields so PyTorch DataLoader(pin_memory=True) uses async DMA."""
+
+        def pm(t: torch.Tensor | None) -> torch.Tensor | None:
+            return None if t is None else t.pin_memory()
+
+        return PackedBatch(
+            code=self.code.pin_memory(),
+            num_q=self.num_q.pin_memory(),
+            num_z=self.num_z.pin_memory(),
+            has_num=self.has_num.pin_memory(),
+            age_yrs=self.age_yrs.pin_memory(),
+            dt_min=self.dt_min.pin_memory(),
+            time_min=self.time_min.pin_memory(),
+            position_ids=self.position_ids.pin_memory(),
+            ts_pos_id=self.ts_pos_id.pin_memory(),
+            is_prefix=self.is_prefix.pin_memory(),
+            doc_id=self.doc_id.pin_memory(),
+            cu_seqlens=self.cu_seqlens.pin_memory(),
+            last_idx=self.last_idx.pin_memory(),
+            recency_min=self.recency_min.pin_memory(),
+            row_indices=self.row_indices.pin_memory(),
+            patient_feats=pm(self.patient_feats),
+            pred_gap_min=pm(self.pred_gap_min),
+            pred_age_yrs=pm(self.pred_age_yrs),
+            surv_anc_idx=pm(self.surv_anc_idx),
+            surv_anc_doc=pm(self.surv_anc_doc),
+            surv_c_days=pm(self.surv_c_days),
+            surv_next_dt=pm(self.surv_next_dt),
+            surv_anc_gap_min=pm(self.surv_anc_gap_min),
+            surv_anc_age_yrs=pm(self.surv_anc_age_yrs),
+            surv_tail_codes=pm(self.surv_tail_codes),
+            surv_tail_dt=pm(self.surv_tail_dt),
+            surv_tail_pos_s=pm(self.surv_tail_pos_s),
+            surv_tail_pos_c=pm(self.surv_tail_pos_c),
+            surv_tail_pos_dt=pm(self.surv_tail_pos_dt),
+            real_tot=self.real_tot,
+            age_days=pm(self.age_days),
+            eq_anc_idx=pm(self.eq_anc_idx),
+            eq_doc_id=pm(self.eq_doc_id),
+            eq_target_code=pm(self.eq_target_code),
+            eq_horizon_days=pm(self.eq_horizon_days),
+            eq_y_occurs=pm(self.eq_y_occurs),
+            eq_y_cens=pm(self.eq_y_cens),
+            delta_z=pm(self.delta_z),
+            has_prev=pm(self.has_prev),
+        )
+
     def to(self, device: torch.device, *, non_blocking: bool = True) -> PackedBatch:
         """Move all tensor fields to ``device``."""
 
@@ -100,8 +157,17 @@ class PackedBatch:
             pred_gap_min=mv(self.pred_gap_min),
             pred_age_yrs=mv(self.pred_age_yrs),
             surv_anc_idx=mv(self.surv_anc_idx),
+            surv_anc_doc=mv(self.surv_anc_doc),
             surv_c_days=mv(self.surv_c_days),
             surv_next_dt=mv(self.surv_next_dt),
+            surv_anc_gap_min=mv(self.surv_anc_gap_min),
+            surv_anc_age_yrs=mv(self.surv_anc_age_yrs),
+            surv_tail_codes=mv(self.surv_tail_codes),
+            surv_tail_dt=mv(self.surv_tail_dt),
+            surv_tail_pos_s=mv(self.surv_tail_pos_s),
+            surv_tail_pos_c=mv(self.surv_tail_pos_c),
+            surv_tail_pos_dt=mv(self.surv_tail_pos_dt),
+            real_tot=self.real_tot,
             age_days=mv(self.age_days),
             eq_anc_idx=mv(self.eq_anc_idx),
             eq_doc_id=mv(self.eq_doc_id),
@@ -169,8 +235,13 @@ def collate_packed(
     pred_age = np.zeros(b_sz, dtype=np.float32)
 
     anc_idx_parts: list[np.ndarray] = []
+    anc_doc_parts: list[np.ndarray] = []
     anc_c_parts: list[np.ndarray] = []
     anc_dt_parts: list[np.ndarray] = []
+    anc_gap_parts: list[np.ndarray] = []
+    anc_age_parts: list[np.ndarray] = []
+    anc_tc_parts: list[np.ndarray] = []
+    anc_tdt_parts: list[np.ndarray] = []
     has_age_days = any("age_days" in it for it in items)
     age_days_arr = np.zeros(tot_len, dtype=np.float32) if has_age_days else None
     eq_anc_parts: list[np.ndarray] = []
@@ -225,9 +296,18 @@ def collate_packed(
                 age_days_arr[off:end] = np.asarray(it["age_yrs"], dtype=np.float32) * 365.25
 
         if "surv_anc_pos" in it and it["surv_anc_pos"].size > 0:
+            n_a = int(it["surv_anc_pos"].size)
             anc_idx_parts.append(it["surv_anc_pos"] + off)
+            anc_doc_parts.append(np.full(n_a, i, dtype=np.int64))
             anc_c_parts.append(it["surv_c_days"])
             anc_dt_parts.append(it["surv_next_dt"])
+            if "surv_anc_gap_min" in it:
+                anc_gap_parts.append(it["surv_anc_gap_min"])
+            if "surv_anc_age_yrs" in it:
+                anc_age_parts.append(it["surv_anc_age_yrs"])
+            if "surv_tail_codes" in it:
+                anc_tc_parts.append(it["surv_tail_codes"])
+                anc_tdt_parts.append(it["surv_tail_dt"])
         if "eq_anc_pos" in it and it["eq_anc_pos"].size > 0:
             n_q = int(it["eq_anc_pos"].size)
             eq_anc_parts.append(it["eq_anc_pos"] + off)
@@ -248,18 +328,57 @@ def collate_packed(
         cu[b_sz + 1] = tot_len
 
     surv_anc_t: torch.Tensor | None = None
+    surv_doc_t: torch.Tensor | None = None
     surv_c_t: torch.Tensor | None = None
     surv_dt_t: torch.Tensor | None = None
+    surv_gap_t: torch.Tensor | None = None
+    surv_age_t: torch.Tensor | None = None
+    surv_tc_t: torch.Tensor | None = None
+    surv_tdt_t: torch.Tensor | None = None
+    surv_pos_s_t: torch.Tensor | None = None
+    surv_pos_c_t: torch.Tensor | None = None
+    surv_pos_dt_t: torch.Tensor | None = None
     if anc_idx_parts:
         a_idx = np.concatenate(anc_idx_parts)
+        a_doc = np.concatenate(anc_doc_parts)
         a_c = np.concatenate(anc_c_parts)
         a_dt = np.concatenate(anc_dt_parts, axis=0)
+        a_gap = np.concatenate(anc_gap_parts) if len(anc_gap_parts) == len(anc_idx_parts) else None
+        a_age = np.concatenate(anc_age_parts) if len(anc_age_parts) == len(anc_idx_parts) else None
+        a_tc = (
+            np.concatenate(anc_tc_parts, axis=0)
+            if len(anc_tc_parts) == len(anc_idx_parts)
+            else None
+        )
+        a_tdt = (
+            np.concatenate(anc_tdt_parts, axis=0)
+            if len(anc_tdt_parts) == len(anc_idx_parts)
+            else None
+        )
         if surv_max_anchors_pack > 0 and a_idx.size > surv_max_anchors_pack:
             pick = np.linspace(0, a_idx.size - 1, surv_max_anchors_pack, dtype=np.int64)
-            a_idx, a_c, a_dt = a_idx[pick], a_c[pick], a_dt[pick]
+            a_idx, a_doc, a_c, a_dt = a_idx[pick], a_doc[pick], a_c[pick], a_dt[pick]
+            if a_gap is not None:
+                a_gap = a_gap[pick]
+            if a_age is not None:
+                a_age = a_age[pick]
+            if a_tc is not None and a_tdt is not None:
+                a_tc, a_tdt = a_tc[pick], a_tdt[pick]
         surv_anc_t = torch.from_numpy(a_idx)
+        surv_doc_t = torch.from_numpy(a_doc)
         surv_c_t = torch.from_numpy(a_c)
         surv_dt_t = torch.from_numpy(a_dt)
+        if a_gap is not None:
+            surv_gap_t = torch.from_numpy(a_gap)
+        if a_age is not None:
+            surv_age_t = torch.from_numpy(a_age)
+        if a_tc is not None and a_tdt is not None:
+            surv_tc_t = torch.from_numpy(a_tc)
+            surv_tdt_t = torch.from_numpy(a_tdt)
+            nz_s, nz_p = np.nonzero((a_tc >= 3) & np.isfinite(a_tdt))
+            surv_pos_s_t = torch.from_numpy(nz_s.astype(np.int64))
+            surv_pos_c_t = torch.from_numpy(a_tc[nz_s, nz_p].astype(np.int64))
+            surv_pos_dt_t = torch.from_numpy(a_tdt[nz_s, nz_p].astype(np.float32))
 
     eq_anc_t: torch.Tensor | None = None
     eq_doc_t: torch.Tensor | None = None
@@ -311,8 +430,17 @@ def collate_packed(
         pred_gap_min=torch.from_numpy(pred_gap),
         pred_age_yrs=torch.from_numpy(pred_age),
         surv_anc_idx=surv_anc_t,
+        surv_anc_doc=surv_doc_t,
         surv_c_days=surv_c_t,
         surv_next_dt=surv_dt_t,
+        surv_anc_gap_min=surv_gap_t,
+        surv_anc_age_yrs=surv_age_t,
+        surv_tail_codes=surv_tc_t,
+        surv_tail_dt=surv_tdt_t,
+        surv_tail_pos_s=surv_pos_s_t,
+        surv_tail_pos_c=surv_pos_c_t,
+        surv_tail_pos_dt=surv_pos_dt_t,
+        real_tot=int(tot_real),
         age_days=None if age_days_arr is None else torch.from_numpy(age_days_arr).unsqueeze(0),
         eq_anc_idx=eq_anc_t,
         eq_doc_id=eq_doc_t,

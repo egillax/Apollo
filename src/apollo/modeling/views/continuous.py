@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import multiprocessing as mp
 from typing import Any
 
 import numpy as np
@@ -58,7 +60,7 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
         self.surv_spec = surv_spec
         self.permute_same_ts = bool(permute_same_ts)
         self.seed = int(seed)
-        self.epoch = 0
+        self._epoch = mp.Value("i", 0)
         self.code_remap = code_remap
         self.rollup_ancestors = bool(rollup_ancestors and store.has_ontology)
         self.death_sec = (
@@ -70,9 +72,18 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
             store.offsets, budget, min_events=2
         )
 
+    @property
+    def epoch(self) -> int:
+        """Current shared epoch counter visible across persistent DataLoader workers."""
+        return int(self._epoch.value)
+
+    @epoch.setter
+    def epoch(self, val: int) -> None:
+        self._epoch.value = int(val)
+
     def set_epoch(self, epoch: int) -> None:
         """Advance epoch seed so same-timestamp permutations and sampled anchors vary each epoch."""
-        self.epoch = int(epoch)
+        self._epoch.value = int(epoch)
 
     def __len__(self) -> int:
         return int(self.chunk_subj.size)
@@ -227,4 +238,82 @@ def estimate_null_survival_stats(
         "target_weights": w.astype(np.float32),
         "null_log_haz": null_log_haz.astype(np.float32),
         "null_denom": max(1e-6, null_denom),
+    }
+
+
+def estimate_tail_survival_stats(
+    store: TimelineStore,
+    surv_spec: SurvivalTargetSpec,
+    *,
+    max_seq_len: int = 2048,
+    n_chunks: int = 12000,
+    seed: int = 202,
+    log_haz_min: float = -25.0,
+) -> dict[str, Any]:
+    """Estimate rate-proportional HT sampling probabilities and null log-hazards for tail codes."""
+    v = int(surv_spec.vocab_size)
+    tail_mask = surv_spec.open_vocab_mask()
+    pf = store.compute_unique_patient_freq()[:v].astype(np.float64)
+    tail_cids = np.flatnonzero(tail_mask & (pf > 0.0))
+    if tail_cids.size == 0:
+        return {
+            "tail_code_ids": np.zeros(0, dtype=np.int64),
+            "tail_sample_prob": np.zeros(0, dtype=np.float32),
+            "tail_null_log_haz": np.full(v, -12.0, dtype=np.float32),
+            "tail_null_denom": 1.0,
+        }
+
+    # Estimate total anchor person-days & observed tail positive hits on a train chunk sample
+    ds = ContinuousPretrainDataset(
+        store,
+        max_seq_len=max_seq_len,
+        surv_spec=surv_spec,
+        permute_same_ts=False,
+        seed=seed,
+        rollup_ancestors=False,
+    )
+    rng = np.random.default_rng(seed)
+    n_tot = len(ds)
+    n_use = min(n_tot, int(n_chunks))
+    picks = rng.choice(n_tot, size=n_use, replace=False) if n_use < n_tot else np.arange(n_tot)
+
+    tot_expo_days = 0.0
+    n_anc = 0
+    hits_v = np.zeros(v, dtype=np.float64)
+    h_max = float(surv_spec.edges_days[-1])
+    for idx in picks.tolist():
+        it = ds[idx]
+        if "surv_c_days" not in it or it["surv_c_days"].size == 0:
+            continue
+        c_cap = np.clip(it["surv_c_days"].astype(np.float64), 1e-4, h_max)
+        tot_expo_days += float(c_cap.sum())
+        n_anc += int(c_cap.size)
+        if "surv_tail_codes" in it and "surv_tail_dt" in it:
+            tc = it["surv_tail_codes"]
+            tdt = it["surv_tail_dt"]
+            ok = (tc >= 3) & (tc < v) & np.isfinite(tdt)
+            if np.any(ok):
+                np.add.at(hits_v, tc[ok], 1.0)
+
+    denom_expo = max(1.0, tot_expo_days)
+    # Empirical-Bayes shrinkage blending sampled hits with unique-patient prevalence
+    scale_pf = float(hits_v[tail_cids].sum() + 1.0) / float(pf[tail_cids].sum() + 1.0)
+    est_hits = np.maximum(hits_v[tail_cids], 0.25 * pf[tail_cids] * scale_pf) + 0.05
+    rates = np.clip(est_hits / denom_expo, math.exp(log_haz_min), math.exp(2.0))
+    null_lh = np.full(v, -12.0, dtype=np.float64)
+    null_lh[tail_cids] = np.log(rates)
+
+    # Optimal rate-proportional proposal q_c proportional to rate_c^0.75 (minimizes HT variance)
+    prop = np.power(np.maximum(rates, 1e-12), 0.75)
+    prop = prop / float(prop.sum())
+
+    # Mean null deviance per anchor across all tail codes so tail loss starts at ~1.0
+    mean_expo_per_anc = denom_expo / float(max(1, n_anc))
+    # Normalize constant-hazard Poisson deviance across tail codes so tail loss starts near ~1.0
+    null_denom = max(0.05, float(rates.sum()) * mean_expo_per_anc * 2.0)
+    return {
+        "tail_code_ids": tail_cids.astype(np.int64),
+        "tail_sample_prob": prop.astype(np.float32),
+        "tail_null_log_haz": null_lh.astype(np.float32),
+        "tail_null_denom": float(null_denom),
     }

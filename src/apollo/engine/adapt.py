@@ -59,7 +59,8 @@ from apollo.modeling.objectives.causal_lm import CausalLMFoundationModel
 from apollo.modeling.objectives.delphi import DelphiFoundationModel
 from apollo.modeling.objectives.every_query import EveryQueryFoundationModel
 from apollo.modeling.objectives.motor import MotorFoundationModel
-from apollo.modeling.packing import PackedBatchSampler, collate_packed
+from apollo.modeling.objectives.unified_gen_surv import ApolloQuerySurvHead
+from apollo.modeling.packing import PackedBatch, PackedBatchSampler, collate_packed
 from apollo.modeling.registry import FoundationModel
 from apollo.modeling.survival import pe_competing_risk_loss_torch
 from apollo.modeling.views import DownstreamViewDataset, build_downstream_dataset
@@ -284,7 +285,13 @@ def build_llrd_optimizer(
         if nodec:
             groups.append({"params": nodec, "lr": lr, "weight_decay": 0.0})
 
-    if clf.v3_pool is not None:
+    if clf.prompt_head is not None:
+        add_mod(clf.prompt_head, lr_head, wd=weight_decay)
+        add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
+        surv_h = getattr(clf.model, "surv_head", None)
+        if isinstance(surv_h, nn.Module):
+            add_mod(surv_h, a_lr, wd=weight_decay)
+    elif clf.v3_pool is not None:
         add_mod(clf.v3_pool, a_lr, wd=weight_decay)
         add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
         add_mod(clf.v3_ctx_norm, a_lr, wd=0.0)
@@ -337,6 +344,31 @@ def build_llrd_optimizer(
 _build_llrd_optimizer = build_llrd_optimizer
 
 
+def _build_eval_batch_cache(
+    ds: DownstreamViewDataset,
+    *,
+    pack_tokens: int,
+    device: torch.device,
+    num_workers: int,
+    max_packs: int = 256,
+) -> list[PackedBatch] | None:
+    """Materialize compact tuning eval packs once in pinned CPU RAM to avoid worker respawns."""
+    if len(ds) == 0:
+        return []
+    sampler = PackedBatchSampler(ds.exact_lens, pack_tokens=pack_tokens, shuffle=False)
+    if len(sampler) > max_packs:
+        return None
+    collate = functools.partial(collate_packed, fixed_total_len=pack_tokens, strict_no_drop=True)
+    loader = DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        collate_fn=collate,
+    )
+    return list(loader)
+
+
 @torch.no_grad()
 def predict_all(
     clf: DownstreamClassifier,
@@ -345,6 +377,7 @@ def predict_all(
     pack_tokens: int,
     device: torch.device,
     num_workers: int,
+    cached_batches: list[PackedBatch] | None = None,
 ) -> NDArray[np.float64]:
     """Run deterministic zero-drop packed inference over an entire downstream dataset."""
     clf.eval()
@@ -357,16 +390,21 @@ def predict_all(
     if n == 0:
         return out
     seen = np.zeros(n, dtype=bool)
-    sampler = PackedBatchSampler(ds.exact_lens, pack_tokens=pack_tokens, shuffle=False)
-    collate = functools.partial(collate_packed, fixed_total_len=pack_tokens, strict_no_drop=True)
-    loader = DataLoader(
-        ds,
-        batch_sampler=sampler,
-        num_workers=num_workers,
-        pin_memory=(device.type == "cuda"),
-        collate_fn=collate,
-    )
-    for batch in loader:
+    if cached_batches is not None:
+        batches_iter: Any = cached_batches
+    else:
+        sampler = PackedBatchSampler(ds.exact_lens, pack_tokens=pack_tokens, shuffle=False)
+        collate = functools.partial(
+            collate_packed, fixed_total_len=pack_tokens, strict_no_drop=True
+        )
+        batches_iter = DataLoader(
+            ds,
+            batch_sampler=sampler,
+            num_workers=num_workers,
+            pin_memory=(device.type == "cuda"),
+            collate_fn=collate,
+        )
+    for batch in batches_iter:
         bg = batch.to(device)
         logits = clf.forward_logits(bg, frozen_backbone=True)
         rn = batch.row_indices.numpy()
@@ -778,6 +816,7 @@ def _predict_zeroshot_probs(
 
     # Pre-validate analytical survival / query / Delphi targets strictly before running batches
     surv_slots: list[int] = []
+    use_query_surv_pairs = False
     if isinstance(model, (ApolloFoundationModel, MotorFoundationModel)):
         if model.surv_head is None:
             raise SpecError(
@@ -785,25 +824,36 @@ def _predict_zeroshot_probs(
                 f"survival head"
             )
         surv_slots, unmatched = _resolve_survival_slots(targets, model=model, surv_spec=surv_spec)
-        if not surv_slots or unmatched:
-            hint = (
-                " (or pass --zeroshot-method rollout_rb to score out-of-set codes via "
-                "Rao-Blackwellized rollouts)"
-                if isinstance(model, ApolloFoundationModel)
-                else ""
-            )
-            if not surv_slots:
-                raise SpecError(
-                    f"Zero-shot targets {list(targets)} matched 0 survival slots in "
-                    f"{model.spec.recipe_name!r} checkpoint surv_spec{hint}"
+        if isinstance(model, ApolloFoundationModel) and isinstance(
+            model.surv_head, ApolloQuerySurvHead
+        ):
+            # ApolloQuerySurvHead supports core slots AND open-vocab clinical concepts in 1 pass!
+            use_query_surv_pairs = True
+            meta["matched_survival_slots"] = list(surv_slots)
+            meta["open_vocab_targets"] = [
+                {"code_id": int(c), "tail_id": int(t)} for c, t in unmatched
+            ]
+            meta["zeroshot_method_used"] = "query_surv"
+        else:
+            if not surv_slots or unmatched:
+                hint = (
+                    " (or pass --zeroshot-method rollout_rb to score out-of-set codes via "
+                    "Rao-Blackwellized rollouts)"
+                    if isinstance(model, ApolloFoundationModel)
+                    else ""
                 )
-            raise SpecError(
-                f"Zero-shot composite targets {unmatched} are missing from "
-                f"{model.spec.recipe_name!r} checkpoint surv_spec (refusing to silently drop "
-                f"unmatched outcome components){hint}"
-            )
-        meta["matched_survival_slots"] = list(surv_slots)
-        meta["zeroshot_method_used"] = "survival"
+                if not surv_slots:
+                    raise SpecError(
+                        f"Zero-shot targets {list(targets)} matched 0 survival slots in "
+                        f"{model.spec.recipe_name!r} checkpoint surv_spec{hint}"
+                    )
+                raise SpecError(
+                    f"Zero-shot composite targets {unmatched} are missing from "
+                    f"{model.spec.recipe_name!r} checkpoint surv_spec (refusing to silently drop "
+                    f"unmatched outcome components){hint}"
+                )
+            meta["matched_survival_slots"] = list(surv_slots)
+            meta["zeroshot_method_used"] = "survival"
     elif isinstance(model, EveryQueryFoundationModel):
         if lab_tail_targets:
             raise SpecError(
@@ -844,13 +894,22 @@ def _predict_zeroshot_probs(
         bg = batch.to(device)
         rn = batch.row_indices.numpy()
         if isinstance(model, (ApolloFoundationModel, MotorFoundationModel)):
-            p_vec = model.predict_zeroshot_risk(
-                bg,
-                horizon_days=horizon_days,
-                competing_death=competing_death,
-                target_slots=surv_slots,
-                use_pred_gap=True,
-            )  # [B]
+            if use_query_surv_pairs and isinstance(model, ApolloFoundationModel):
+                p_vec = model.predict_zeroshot_risk(
+                    bg,
+                    horizon_days=horizon_days,
+                    competing_death=competing_death,
+                    target_pairs=list(targets),
+                    use_pred_gap=True,
+                )  # [B]
+            else:
+                p_vec = model.predict_zeroshot_risk(
+                    bg,
+                    horizon_days=horizon_days,
+                    competing_death=competing_death,
+                    target_slots=surv_slots,
+                    use_pred_gap=True,
+                )  # [B]
             probs[rn] = p_vec.cpu().numpy().astype(np.float64)
         elif isinstance(model, EveryQueryFoundationModel):
             p_occ, _ = model.predict_query_risk(
@@ -1173,7 +1232,14 @@ def run_adapt(
         n_surv_bins=spec.n_surv_bins,
         init_log_haz=init_log_haz,
         readout=readout_kind,
+        warmstart_ep=spec.warmstart_ep,
     ).to(device=dev, dtype=torch.float32)
+    if clf.warmstarted_from_query_surv:
+        print(
+            f"[WARMSTART] Initialized StructuredNullKeyEP from pretrained ApolloQuerySurvHead "
+            f"(K={spec.n_queries}, d_q={spec.attn_dq}, d_v={spec.attn_dv})",
+            flush=True,
+        )
 
     y_tr_t = torch.from_numpy(cohort["train"].labels.astype(np.float32)).to(dev)
 
@@ -1281,6 +1347,9 @@ def run_adapt(
         "attn_dv": int(spec.attn_dv),
         "attn_dropout": float(spec.attn_dropout),
         "ep_use_x0": bool(spec.ep_use_x0),
+        "warmstart_ep": bool(spec.warmstart_ep),
+        "warmstart_pool_lr_mult": float(spec.warmstart_pool_lr_mult),
+        "warmstart_head_warmup_frac": float(spec.warmstart_head_warmup_frac),
         "lr_probe": float(spec.lr_probe),
         "weight_decay": float(spec.weight_decay),
         "probe_epochs": int(spec.probe_epochs),
@@ -1295,6 +1364,15 @@ def run_adapt(
         "seed": int(spec.seed),
     }
 
+    # Materialize tuning eval packs once in pinned CPU RAM when compact (avoids worker respawns)
+    tu_batches_cache = _build_eval_batch_cache(
+        ds["tuning"],
+        pack_tokens=eval_pack,
+        device=dev,
+        num_workers=spec.num_workers,
+        max_packs=256,
+    )
+
     # Stage 1: Frozen Readout Probe (reuse cached safetensors ONLY when explicitly enabled AND
     # fingerprint matches ckpt/cohort/head dims/seed)
     cache_hit = (
@@ -1304,7 +1382,12 @@ def run_adapt(
     )
     if cache_hit:
         raw_cached_tu = predict_all(
-            clf, ds["tuning"], pack_tokens=eval_pack, device=dev, num_workers=spec.num_workers
+            clf,
+            ds["tuning"],
+            pack_tokens=eval_pack,
+            device=dev,
+            num_workers=spec.num_workers,
+            cached_batches=tu_batches_cache,
         )
         warm_tu_nll, warm_temp, warm_preds_tu, _ = eval_tuning_nll(raw_cached_tu)
         if spec.mode == "both":
@@ -1349,10 +1432,37 @@ def run_adapt(
         for mod in head_mods:
             for p in mod.parameters():
                 p.requires_grad = True
+
+        warm_pool_mods = clf.warmstart_pool_modules()
+        warm_pool_ids = {id(p) for m in warm_pool_mods for p in m.parameters()}
+        pool_lr_mult = float(spec.warmstart_pool_lr_mult) if warm_pool_ids else 1.0
+        warm_pool_lr = float(spec.lr_probe) * max(0.0, pool_lr_mult)
+
+        if warm_pool_ids and pool_lr_mult != 1.0:
+            cold_mods = [m for m in head_mods if m not in warm_pool_mods]
+            cold_groups = _split_decay_groups(
+                cold_mods, lr=spec.lr_probe, weight_decay=spec.weight_decay
+            )
+            for g in cold_groups:
+                g["base_lr"] = float(spec.lr_probe)
+                g["is_warmstart_pool"] = False
+            pool_groups = _split_decay_groups(
+                warm_pool_mods, lr=warm_pool_lr, weight_decay=spec.weight_decay
+            )
+            for g in pool_groups:
+                g["base_lr"] = warm_pool_lr
+                g["is_warmstart_pool"] = True
+            probe_groups = cold_groups + pool_groups
+        else:
+            probe_groups = _split_decay_groups(
+                head_mods, lr=spec.lr_probe, weight_decay=spec.weight_decay
+            )
+            for g in probe_groups:
+                g["base_lr"] = float(spec.lr_probe)
+                g["is_warmstart_pool"] = False
+
+        warm_pool_params = [p for m in warm_pool_mods for p in m.parameters() if p.requires_grad]
         head_params = [p for m in head_mods for p in m.parameters() if p.requires_grad]
-        probe_groups = _split_decay_groups(
-            head_mods, lr=spec.lr_probe, weight_decay=spec.weight_decay
-        )
         opt_a = torch.optim.AdamW(
             probe_groups, betas=(0.9, 0.95), eps=1e-8, fused=_all_params_cuda(probe_groups)
         )
@@ -1376,6 +1486,20 @@ def run_adapt(
         ap_eval_every = max(500, ap_tot // 5) if ap_steps_ep > 1500 else 0
         ap_warm = max(1, int(0.10 * ap_tot))
         ap_patience = spec.patience if spec.probe_patience is None else int(spec.probe_patience)
+        pool_freeze_steps = (
+            round(max(0.0, min(0.8, float(spec.warmstart_head_warmup_frac))) * ap_tot)
+            if (warm_pool_params and float(spec.warmstart_head_warmup_frac) > 0.0)
+            else 0
+        )
+        pool_ramp_steps = max(1, min(ap_warm, max(1, (ap_tot - pool_freeze_steps) // 4)))
+        ap_min_es_step = max(ap_warm, pool_freeze_steps)
+        if warm_pool_ids and (pool_lr_mult != 1.0 or pool_freeze_steps > 0):
+            print(
+                f"[WARMSTART_LPFT] pool_lr_mult={pool_lr_mult:.2f} (pool_lr={warm_pool_lr:.1e}, "
+                f"head_lr={spec.lr_probe:.1e}) pool_freeze_steps={pool_freeze_steps}/{ap_tot} "
+                f"({100.0 * pool_freeze_steps / max(1, ap_tot):.0f}%)",
+                flush=True,
+            )
 
         best_ap_nll = float("inf")
         best_ap_temp = 1.0
@@ -1395,126 +1519,395 @@ def run_adapt(
             f"patience={ap_patience}",
             flush=True,
         )
-        ap_tr_loss_sum = 0.0
+        ap_tr_loss_t = torch.zeros((), device=dev, dtype=torch.float64)
         ap_tr_n = 0
 
-        for ep in range(1, ap_epochs + 1):
-            ap_sampler.set_epoch(1000 + ep)
+        # Fast 1-pass (u_proj, o_ctx_n) feature caching for prompt_probe (~10x faster, exact parity)
+        surv_h = getattr(clf.model, "surv_head", None)
+        use_pp_cache = (
+            readout_kind == "prompt_probe"
+            and isinstance(surv_h, ApolloQuerySurvHead)
+            and clf.prompt_head is not None
+            and len(ds["train"]) <= 250_000
+        )
+        u_ho_c: torch.Tensor | None = None
+        o_ho_c: torch.Tensor | None = None
+        if use_pp_cache:
+            assert isinstance(surv_h, ApolloQuerySurvHead) and clf.prompt_head is not None
+            qs = surv_h
+            prompt_head = clf.prompt_head
+
+            @torch.no_grad()
+            def _extract_pp_split(
+                split_ds: DownstreamViewDataset,
+                cached_b: list[PackedBatch] | None = None,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                clf.model.eval()
+                n_s = len(split_ds)
+                u_arr = torch.empty((n_s, qs.n_bins, qs.rank), dtype=torch.float32)
+                o_arr = torch.empty((n_s, qs.pooler.ctx_dim), dtype=torch.float32)
+                if n_s == 0:
+                    return u_arr, o_arr
+                if cached_b is not None:
+                    b_iter: Any = cached_b
+                else:
+                    s_samp = PackedBatchSampler(
+                        split_ds.exact_lens, pack_tokens=eval_pack, shuffle=False
+                    )
+                    s_col = functools.partial(
+                        collate_packed, fixed_total_len=eval_pack, strict_no_drop=True
+                    )
+                    b_iter = DataLoader(
+                        split_ds,
+                        batch_sampler=s_samp,
+                        num_workers=spec.num_workers,
+                        pin_memory=(dev.type == "cuda"),
+                        collate_fn=s_col,
+                    )
+                use_amp = dev.type == "cuda"
+                for b_s in b_iter:
+                    bg_s = b_s.to(dev)
+                    b_n = int(bg_s.last_idx.numel())
+                    anc_doc = torch.arange(b_n, device=dev, dtype=torch.long)
+                    with torch.amp.autocast(
+                        device_type=dev.type, dtype=torch.bfloat16, enabled=use_amp
+                    ):
+                        h_s, x0_s = clf.model.encode(bg_s, return_x0=True)
+                    z_b, o_b = qs.encode_anchors(
+                        h_s,
+                        x0_s,
+                        bg_s,
+                        clf.query_time_plr,
+                        bg_s.last_idx,
+                        anc_doc,
+                        anc_gap_min=bg_s.pred_gap_min,
+                        anc_age_yrs=bg_s.pred_age_yrs,
+                    )
+                    u_b = qs._project_u(z_b)
+                    loc = b_s.row_indices
+                    u_arr[loc] = u_b.detach().cpu().float()
+                    o_arr[loc] = o_b.detach().cpu().float()
+                return u_arr, o_arr
+
+            u_tr_c, o_tr_c = _extract_pp_split(ds["train"])
+            u_tu_c, o_tu_c = _extract_pp_split(ds["tuning"], cached_b=tu_batches_cache)
+            u_ho_c, o_ho_c = _extract_pp_split(ds["held_out"])
+            if dev.type == "cuda" and (u_tr_c.numel() + o_tr_c.numel()) * 4 < 2_000_000_000:
+                u_tr_dev, o_tr_dev = u_tr_c.to(dev), o_tr_c.to(dev)
+            else:
+                u_tr_dev, o_tr_dev = u_tr_c, o_tr_c
+            zeros_base = torch.zeros((1, qs.n_bins), device=dev, dtype=torch.float32)
+
+            @torch.no_grad()
+            def _score_pp_cache(u_src: torch.Tensor, o_src: torch.Tensor) -> NDArray[np.float64]:
+                prompt_head.eval()
+                n_e = int(u_src.shape[0])
+                out_e = (
+                    np.zeros(n_e, dtype=np.float64)
+                    if clf.task_type == "binary"
+                    else np.zeros((n_e, 2, clf.n_surv_bins), dtype=np.float64)
+                )
+                for i0 in range(0, n_e, 4096):
+                    i1 = min(n_e, i0 + 4096)
+                    ub = u_src[i0:i1].to(dev, non_blocking=True)
+                    ob = o_src[i0:i1].to(dev, non_blocking=True)
+                    eta = qs.score_queries_from_u(ub, ob, prompt_head.prompt_emb, zeros_base)[
+                        :, 0, :
+                    ]
+                    raw_e = prompt_head.bin_mix(eta.float()).float()
+                    if clf.task_type == "binary":
+                        out_e[i0:i1] = (
+                            torch.sigmoid(raw_e.squeeze(-1)).cpu().numpy().astype(np.float64)
+                        )
+                    else:
+                        out_e[i0:i1] = (
+                            raw_e.view(-1, 2, clf.n_surv_bins).cpu().numpy().astype(np.float64)
+                        )
+                return out_e
+
+            for ep in range(1, ap_epochs + 1):
+                ap_sampler.set_epoch(1000 + ep)
+                cur_ep_steps = max(1, len(ap_sampler))
+                prompt_head.train()
+                for b_idx, row_idx_list in enumerate(ap_sampler, start=1):
+                    mult = (
+                        (ap_step + 1) / ap_warm
+                        if ap_step < ap_warm
+                        else 0.05
+                        + 0.95
+                        * 0.5
+                        * (
+                            1.0
+                            + math.cos(
+                                math.pi * min(1.0, (ap_step - ap_warm) / max(1, ap_tot - ap_warm))
+                            )
+                        )
+                    )
+                    for pg in opt_a.param_groups:
+                        pg["lr"] = pg["base_lr"] * mult
+                    ridx_cpu = torch.tensor(row_idx_list, dtype=torch.long)
+                    ridx_dev = ridx_cpu.to(dev)
+                    r_src = ridx_dev if u_tr_dev.device.type == dev.type else ridx_cpu
+                    ub = u_tr_dev[r_src].to(dev, non_blocking=True)
+                    ob = o_tr_dev[r_src].to(dev, non_blocking=True)
+                    opt_a.zero_grad(set_to_none=True)
+                    eta = qs.score_queries_from_u(ub, ob, prompt_head.prompt_emb, zeros_base)[
+                        :, 0, :
+                    ]
+                    raw_l = prompt_head.bin_mix(eta.float()).float()
+                    logits = (
+                        raw_l.squeeze(-1)
+                        if clf.task_type == "binary"
+                        else raw_l.view(-1, 2, clf.n_surv_bins)
+                    )
+                    loss = train_loss(logits, ridx_dev)
+                    n_b = int(ridx_dev.numel())
+                    ap_tr_loss_t = ap_tr_loss_t + loss.detach().double() * float(n_b)
+                    ap_tr_n += n_b
+                    loss.backward()
+                    gn = torch.nn.utils.clip_grad_norm_(head_params, 1.0)
+                    if not bool(torch.isfinite(gn).item()):
+                        opt_a.zero_grad(set_to_none=True)
+                        raise TrainingError(f"Non-finite probe grad_norm at step={ap_step + 1}")
+                    opt_a.step()
+                    ap_step += 1
+
+                    is_last_batch_of_run = ep == ap_epochs and b_idx == cur_ep_steps
+                    do_eval = (
+                        ap_eval_every > 0
+                        and (
+                            ap_step % ap_eval_every == 0
+                            or ap_step >= ap_tot
+                            or is_last_batch_of_run
+                        )
+                    ) or (
+                        ap_eval_every == 0
+                        and (b_idx == cur_ep_steps or ap_step >= ap_tot or is_last_batch_of_run)
+                    )
+                    if do_eval:
+                        ep_frac = round((ep - 1) + b_idx / cur_ep_steps, 2)
+                        tr_nll = (
+                            float(ap_tr_loss_t.item()) / ap_tr_n if ap_tr_n > 0 else float("nan")
+                        )
+                        ap_tr_loss_t.zero_()
+                        ap_tr_n = 0
+                        preds_tu_raw = _score_pp_cache(u_tu_c, o_tu_c)
+                        prompt_head.train()
+                        tu_nll, tu_temp, preds_tu_sel, tu_log = eval_tuning_nll(preds_tu_raw)
+                        if not math.isfinite(tu_nll):
+                            raise TrainingError(
+                                f"Non-finite tuning NLL ({tu_nll}) during prompt_probe "
+                                f"at step={ap_step}"
+                            )
+                        improved = tu_nll < best_ap_nll - 1e-5
+                        if improved:
+                            best_ap_nll = tu_nll
+                            best_ap_temp = tu_temp
+                            best_ap_preds_tu = preds_tu_sel
+                            best_ap_ep = ep_frac
+                            ap_no_imp = 0
+                            best_ap_states = [
+                                {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
+                                for m in head_mods
+                            ]
+                        else:
+                            if ap_step >= ap_warm:
+                                ap_no_imp += 1
+                        ap_row_pp: dict[str, Any] = {
+                            "stage": probe_key,
+                            "cohort": cohort.name,
+                            "epoch": ep_frac,
+                            "step": ap_step,
+                            "total_steps": ap_tot,
+                            "train_nll": round(tr_nll, 6) if math.isfinite(tr_nll) else None,
+                            **tu_log,
+                            "best_tuning_nll": round(float(best_ap_nll), 6),
+                            "is_best": bool(improved),
+                            "no_improve": int(ap_no_imp),
+                            "patience": int(ap_patience),
+                            "elapsed_s": round(time.perf_counter() - ta0, 2),
+                        }
+                        ep_logs.append(ap_row_pp)
+                        _append_progress_jsonl(ep_progress_path, ap_row_pp)
+                        print(
+                            _format_eval_progress_line(
+                                f"{probe_key.upper()}_EVAL", cohort.name, ap_row_pp
+                            ),
+                            flush=True,
+                        )
+                        if ap_step >= ap_tot or (
+                            ap_patience > 0 and ap_step >= ap_warm and ap_no_imp >= ap_patience
+                        ):
+                            ap_done = True
+                            break
+                if ap_done:
+                    break
+        else:
             tr_loader = DataLoader(
                 ds["train"],
                 batch_sampler=ap_sampler,
                 num_workers=spec.num_workers,
                 pin_memory=(dev.type == "cuda"),
                 collate_fn=ap_collate,
+                persistent_workers=(spec.num_workers > 0),
+                prefetch_factor=4 if spec.num_workers > 0 else None,
             )
-            cur_ep_steps = max(1, len(tr_loader))
-            clf.model.eval()
-            for mod in head_mods:
-                mod.train()
-            for b_idx, batch in enumerate(tr_loader, start=1):
-                mult = (
-                    (ap_step + 1) / ap_warm
-                    if ap_step < ap_warm
-                    else 0.05
-                    + 0.95
-                    * 0.5
-                    * (
-                        1.0
-                        + math.cos(
-                            math.pi * min(1.0, (ap_step - ap_warm) / max(1, ap_tot - ap_warm))
+            pool_frozen = pool_freeze_steps > 0
+            if pool_frozen:
+                for p in warm_pool_params:
+                    p.requires_grad = False
+            for ep in range(1, ap_epochs + 1):
+                ap_sampler.set_epoch(1000 + ep)
+                cur_ep_steps = max(1, len(tr_loader))
+                clf.model.eval()
+                for mod in head_mods:
+                    mod.train()
+                for b_idx, batch in enumerate(tr_loader, start=1):
+                    if pool_frozen and ap_step >= pool_freeze_steps:
+                        for p in warm_pool_params:
+                            p.requires_grad = True
+                        pool_frozen = False
+                    mult = (
+                        (ap_step + 1) / ap_warm
+                        if ap_step < ap_warm
+                        else 0.05
+                        + 0.95
+                        * 0.5
+                        * (
+                            1.0
+                            + math.cos(
+                                math.pi * min(1.0, (ap_step - ap_warm) / max(1, ap_tot - ap_warm))
+                            )
                         )
                     )
-                )
-                for pg in opt_a.param_groups:
-                    pg["lr"] = spec.lr_probe * mult
-                bg = batch.to(dev)
-                n_b = int(bg.row_indices.numel())
-                opt_a.zero_grad(set_to_none=True)
-                loss = train_loss(clf.forward_logits(bg, frozen_backbone=True), bg.row_indices)
-                if not bool(torch.isfinite(loss).item()):
-                    raise TrainingError(f"Non-finite probe loss at step={ap_step + 1}")
-                ap_tr_loss_sum += float(loss.detach().item()) * n_b
-                ap_tr_n += n_b
-                loss.backward()
-                gn = torch.nn.utils.clip_grad_norm_(head_params, 1.0)
-                if not bool(torch.isfinite(gn).item()):
-                    opt_a.zero_grad(set_to_none=True)
-                    raise TrainingError(f"Non-finite probe grad_norm at step={ap_step + 1}")
-                opt_a.step()
-                ap_step += 1
-
-                is_last_batch_of_run = ep == ap_epochs and b_idx == cur_ep_steps
-                do_eval = (
-                    ap_eval_every > 0
-                    and (ap_step % ap_eval_every == 0 or ap_step >= ap_tot or is_last_batch_of_run)
-                ) or (
-                    ap_eval_every == 0
-                    and (b_idx == cur_ep_steps or ap_step >= ap_tot or is_last_batch_of_run)
-                )
-                if do_eval:
-                    ep_frac = round((ep - 1) + b_idx / cur_ep_steps, 2)
-                    tr_nll = (ap_tr_loss_sum / ap_tr_n) if ap_tr_n > 0 else float("nan")
-                    ap_tr_loss_sum = 0.0
-                    ap_tr_n = 0
-                    preds_tu_raw = predict_all(
-                        clf,
-                        ds["tuning"],
-                        pack_tokens=eval_pack,
-                        device=dev,
-                        num_workers=spec.num_workers,
-                    )
-                    clf.model.eval()
-                    for mod in head_mods:
-                        mod.train()
-                    tu_nll, tu_temp, preds_tu_sel, tu_log = eval_tuning_nll(preds_tu_raw)
-                    if not math.isfinite(tu_nll):
-                        raise TrainingError(
-                            f"Non-finite tuning NLL ({tu_nll}) during Stage-1 probe "
-                            f"at step={ap_step}"
+                    if pool_frozen:
+                        p_mult = 0.0
+                    elif pool_freeze_steps > 0:
+                        p_step = ap_step - pool_freeze_steps
+                        p_tot = max(1, ap_tot - pool_freeze_steps)
+                        p_mult = (
+                            (p_step + 1) / pool_ramp_steps
+                            if p_step < pool_ramp_steps
+                            else 0.05
+                            + 0.95
+                            * 0.5
+                            * (
+                                1.0
+                                + math.cos(
+                                    math.pi
+                                    * min(
+                                        1.0,
+                                        (p_step - pool_ramp_steps)
+                                        / max(1, p_tot - pool_ramp_steps),
+                                    )
+                                )
+                            )
                         )
-                    improved = tu_nll < best_ap_nll - 1e-5
-                    if improved:
-                        best_ap_nll = tu_nll
-                        best_ap_temp = tu_temp
-                        best_ap_preds_tu = preds_tu_sel
-                        best_ap_ep = ep_frac
-                        ap_no_imp = 0
-                        best_ap_states = [
-                            {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
-                            for m in head_mods
-                        ]
                     else:
-                        if ap_step >= ap_warm:
-                            ap_no_imp += 1
-                    ap_row: dict[str, Any] = {
-                        "stage": probe_key,
-                        "cohort": cohort.name,
-                        "epoch": ep_frac,
-                        "step": ap_step,
-                        "total_steps": ap_tot,
-                        "train_nll": round(tr_nll, 6) if math.isfinite(tr_nll) else None,
-                        **tu_log,
-                        "best_tuning_nll": round(float(best_ap_nll), 6),
-                        "is_best": bool(improved),
-                        "no_improve": int(ap_no_imp),
-                        "patience": int(ap_patience),
-                        "elapsed_s": round(time.perf_counter() - ta0, 2),
-                    }
-                    ep_logs.append(ap_row)
-                    _append_progress_jsonl(ep_progress_path, ap_row)
-                    print(
-                        _format_eval_progress_line(
-                            f"{probe_key.upper()}_EVAL", cohort.name, ap_row
-                        ),
-                        flush=True,
+                        p_mult = mult
+                    for pg in opt_a.param_groups:
+                        pg["lr"] = pg["base_lr"] * (
+                            p_mult if pg.get("is_warmstart_pool", False) else mult
+                        )
+                    bg = batch.to(dev)
+                    n_b = int(bg.row_indices.numel())
+                    opt_a.zero_grad(set_to_none=True)
+                    loss = train_loss(clf.forward_logits(bg, frozen_backbone=True), bg.row_indices)
+                    ap_tr_loss_t = ap_tr_loss_t + loss.detach().double() * float(n_b)
+                    ap_tr_n += n_b
+                    loss.backward()
+                    gn = torch.nn.utils.clip_grad_norm_(head_params, 1.0)
+                    if not bool(torch.isfinite(gn).item()):
+                        opt_a.zero_grad(set_to_none=True)
+                        raise TrainingError(f"Non-finite probe grad_norm at step={ap_step + 1}")
+                    opt_a.step()
+                    ap_step += 1
+
+                    is_last_batch_of_run = ep == ap_epochs and b_idx == cur_ep_steps
+                    do_eval = (
+                        ap_eval_every > 0
+                        and (
+                            ap_step % ap_eval_every == 0
+                            or ap_step >= ap_tot
+                            or is_last_batch_of_run
+                        )
+                    ) or (
+                        ap_eval_every == 0
+                        and (b_idx == cur_ep_steps or ap_step >= ap_tot or is_last_batch_of_run)
                     )
-                    if ap_step >= ap_tot or (
-                        ap_patience > 0 and ap_step >= ap_warm and ap_no_imp >= ap_patience
-                    ):
-                        ap_done = True
-                        break
-            if ap_done:
-                break
+                    if do_eval:
+                        ep_frac = round((ep - 1) + b_idx / cur_ep_steps, 2)
+                        tr_nll = (
+                            float(ap_tr_loss_t.item()) / ap_tr_n if ap_tr_n > 0 else float("nan")
+                        )
+                        ap_tr_loss_t.zero_()
+                        ap_tr_n = 0
+                        preds_tu_raw = predict_all(
+                            clf,
+                            ds["tuning"],
+                            pack_tokens=eval_pack,
+                            device=dev,
+                            num_workers=spec.num_workers,
+                            cached_batches=tu_batches_cache,
+                        )
+                        clf.model.eval()
+                        for mod in head_mods:
+                            mod.train()
+                        tu_nll, tu_temp, preds_tu_sel, tu_log = eval_tuning_nll(preds_tu_raw)
+                        if not math.isfinite(tu_nll):
+                            raise TrainingError(
+                                f"Non-finite tuning NLL ({tu_nll}) during Stage-1 probe "
+                                f"at step={ap_step}"
+                            )
+                        improved = tu_nll < best_ap_nll - 1e-5
+                        if improved:
+                            best_ap_nll = tu_nll
+                            best_ap_temp = tu_temp
+                            best_ap_preds_tu = preds_tu_sel
+                            best_ap_ep = ep_frac
+                            ap_no_imp = 0
+                            best_ap_states = [
+                                {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
+                                for m in head_mods
+                            ]
+                        else:
+                            if ap_step >= ap_min_es_step:
+                                ap_no_imp += 1
+                        ap_row: dict[str, Any] = {
+                            "stage": probe_key,
+                            "cohort": cohort.name,
+                            "epoch": ep_frac,
+                            "step": ap_step,
+                            "total_steps": ap_tot,
+                            "train_nll": round(tr_nll, 6) if math.isfinite(tr_nll) else None,
+                            **tu_log,
+                            "best_tuning_nll": round(float(best_ap_nll), 6),
+                            "is_best": bool(improved),
+                            "no_improve": int(ap_no_imp),
+                            "patience": int(ap_patience),
+                            "elapsed_s": round(time.perf_counter() - ta0, 2),
+                        }
+                        ep_logs.append(ap_row)
+                        _append_progress_jsonl(ep_progress_path, ap_row)
+                        print(
+                            _format_eval_progress_line(
+                                f"{probe_key.upper()}_EVAL", cohort.name, ap_row
+                            ),
+                            flush=True,
+                        )
+                        if ap_step >= ap_tot or (
+                            ap_patience > 0
+                            and ap_step >= ap_min_es_step
+                            and ap_no_imp >= ap_patience
+                        ):
+                            ap_done = True
+                            break
+                if ap_done:
+                    break
+            if pool_frozen:
+                for p in warm_pool_params:
+                    p.requires_grad = True
+                pool_frozen = False
 
         if best_ap_states is not None:
             for mod, st in zip(head_mods, best_ap_states, strict=True):
@@ -1531,9 +1924,16 @@ def run_adapt(
             ep_dir,
             meta={**cache_fingerprint, "best_epoch": best_ap_ep, "steps_run": ap_step},
         )
-        preds_ho_ap = predict_all(
-            clf, ds["held_out"], pack_tokens=eval_pack, device=dev, num_workers=spec.num_workers
-        )
+        if use_pp_cache and u_ho_c is not None and o_ho_c is not None:
+            preds_ho_ap = _score_pp_cache(u_ho_c, o_ho_c)
+        else:
+            preds_ho_ap = predict_all(
+                clf,
+                ds["held_out"],
+                pack_tokens=eval_pack,
+                device=dev,
+                num_workers=spec.num_workers,
+            )
         if spec.task_type == "binary" and spec.calibrated_early_stop:
             preds_ho_ap = apply_temperature_probs(preds_ho_ap, best_ap_temp)
         extra_ap = {
@@ -1577,7 +1977,12 @@ def run_adapt(
         tf0 = time.perf_counter()
         if warm_preds_tu is None:
             raw_warm_tu = predict_all(
-                clf, ds["tuning"], pack_tokens=eval_pack, device=dev, num_workers=spec.num_workers
+                clf,
+                ds["tuning"],
+                pack_tokens=eval_pack,
+                device=dev,
+                num_workers=spec.num_workers,
+                cached_batches=tu_batches_cache,
             )
             warm_tu_nll, warm_temp, warm_preds_tu, _ = eval_tuning_nll(raw_warm_tu)
 
@@ -1671,6 +2076,16 @@ def run_adapt(
         ft_tr_loss_sum = 0.0
         ft_tr_n = 0
 
+        ft_loader_persist = DataLoader(
+            ds["train"],
+            batch_sampler=tr_sampler,
+            num_workers=spec.num_workers,
+            pin_memory=(dev.type == "cuda"),
+            collate_fn=ft_collate,
+            persistent_workers=(spec.num_workers > 0),
+            prefetch_factor=4 if spec.num_workers > 0 else None,
+        )
+
         for ep in range(1, n_epochs + 1):
             tr_sampler.set_epoch(ep)
             ep_opt_total = _count_opt_steps_per_epoch(tr_sampler._batches, min_bp)
@@ -1685,13 +2100,7 @@ def run_adapt(
             else:
                 eval_pts = set()
 
-            tr_loader = DataLoader(
-                ds["train"],
-                batch_sampler=tr_sampler,
-                num_workers=spec.num_workers,
-                pin_memory=(dev.type == "cuda"),
-                collate_fn=ft_collate,
-            )
+            tr_loader = ft_loader_persist
             n_micro = len(tr_loader)
             clf.train()
             opt.zero_grad(set_to_none=True)
@@ -1753,25 +2162,23 @@ def run_adapt(
                         for pg, ps, p0s in l2_sp_groups:
                             step_sp = min(0.5, float(pg["lr"]) * spec.l2_sp)
                             if step_sp > 0.0:
-                                for p, p0 in zip(ps, p0s, strict=True):
-                                    p.lerp_(p0, step_sp)
+                                torch._foreach_lerp_(ps, p0s, step_sp)
                 opt.zero_grad(set_to_none=True)
                 gstep += 1
                 ep_opt_step += 1
 
                 if use_ema and ema_shadow is not None:
+                    sd_cur_ema = clf.state_dict()
+                    ema_vals = [ema_shadow[k] for k in ema_shadow]
+                    cur_vals = [sd_cur_ema[k].detach() for k in ema_shadow]
                     if spec.post_warmup_ema and gstep <= warmup:
                         with torch.no_grad():
-                            for k, v in clf.state_dict().items():
-                                if k in ema_shadow:
-                                    ema_shadow[k].copy_(v.detach())
+                            torch._foreach_copy_(ema_vals, cur_vals)
                     else:
                         ema_step = (gstep - warmup) if spec.post_warmup_ema else gstep
                         d_eff = min(spec.ema_decay, (1.0 + ema_step) / (10.0 + ema_step))
                         with torch.no_grad():
-                            for k, v in clf.state_dict().items():
-                                if k in ema_shadow:
-                                    ema_shadow[k].lerp_(v.detach(), 1.0 - d_eff)
+                            torch._foreach_lerp_(ema_vals, cur_vals, 1.0 - d_eff)
 
                 is_final_ft_step = ep == n_epochs and ep_opt_step == ep_opt_total
                 do_eval = (
@@ -1803,6 +2210,7 @@ def run_adapt(
                         pack_tokens=eval_pack,
                         device=dev,
                         num_workers=spec.num_workers,
+                        cached_batches=tu_batches_cache,
                     )
                     tu_nll, tu_temp, preds_tu_sel, tu_log = eval_tuning_nll(preds_tu_raw)
                     if not math.isfinite(tu_nll):

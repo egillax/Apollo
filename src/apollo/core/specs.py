@@ -46,11 +46,14 @@ MOTOR_DEFAULT_EDGES_DAYS: tuple[float, ...] = (
 
 SplitName = Literal["train", "tuning", "held_out"]
 TaskType = Literal["binary", "competing_risk"]
-ReadoutType = Literal["efficient_probing", "structured_ep", "numeric_ep_v3", "linear", "zeroshot"]
+ReadoutType = Literal[
+    "efficient_probing", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear", "zeroshot"
+]
 BackboneName = Literal["hybrid_gdn2", "causal_transformer"]
 RecipeName = Literal[
     "unified_v2",
     "unified_v3",
+    "unified_v4",
     "clmbr_t",
     "motor",
     "cehr_gpt",
@@ -107,6 +110,16 @@ class ModelSpec:
     surv_edges_days: tuple[float, ...] = SURV_DEFAULT_EDGES_DAYS
     surv_tempered: bool = True
     surv_rollup_ontology: bool = False
+    # Architecture v4: Unified ApolloQuerySurv (causal StructuredNullKeyEP + quintiles + gap + HT)
+    use_query_surv: bool = False
+    surv_val_quintiles: bool = False
+    surv_sample_gap: bool = False
+    surv_open_vocab: bool = False
+    query_surv_n_queries: int = 16
+    query_surv_dq: int = 64
+    query_surv_dv: int = 32
+    query_surv_open_vocab_weight: float = 0.25
+    query_surv_open_vocab_neg: int = 256
     motor_hierarchical: bool = True
     motor_ont_vocab_size: int = 0
     delphi_t_min_days: float = 0.0
@@ -272,6 +285,7 @@ class PretrainSpec:
     surv_weight: float = 1.0
     surv_max_anchors_pack: int = 1536
     surv_tempered: bool | None = None
+    snapshot_tokens: tuple[int, ...] = ()
     num_workers: int = 6
     seed: int = 1
     compile_flex: bool | None = None
@@ -298,7 +312,9 @@ class PretrainSpec:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
-        return asdict(self)
+        d = asdict(self)
+        d["snapshot_tokens"] = list(self.snapshot_tokens)
+        return d
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -307,7 +323,7 @@ class AdaptSpec:
 
     task_type: TaskType = "binary"
     mode: Literal["ep_probe", "linear_probe", "ft", "both", "zeroshot"] = "both"
-    readout: Literal["ep", "structured_ep", "numeric_ep_v3", "linear"] = "ep"
+    readout: Literal["ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"] = "ep"
     max_seq_len: int = 4096
     pack_tokens: int = 49152
     eval_pack_tokens: int = 0
@@ -316,6 +332,9 @@ class AdaptSpec:
     attn_dv: int = 64
     attn_dropout: float = 0.1
     ep_use_x0: bool = False
+    warmstart_ep: bool = True
+    warmstart_pool_lr_mult: float = 0.1
+    warmstart_head_warmup_frac: float = 0.15
     probe_epochs: int = 5
     probe_max_steps: int = 5000
     probe_patience: int | None = None
@@ -358,10 +377,19 @@ class AdaptSpec:
         valid_modes = ("ep_probe", "linear_probe", "ft", "both", "zeroshot")
         if self.mode not in valid_modes:
             raise SpecError(f"Invalid AdaptSpec.mode {self.mode!r}; expected one of {valid_modes}")
-        valid_readouts = ("ep", "structured_ep", "numeric_ep_v3", "linear")
+        valid_readouts = ("ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear")
         if self.readout not in valid_readouts:
             raise SpecError(
                 f"Invalid AdaptSpec.readout {self.readout!r}; expected one of {valid_readouts}"
+            )
+        if self.warmstart_pool_lr_mult < 0.0:
+            raise SpecError(
+                f"warmstart_pool_lr_mult must be >= 0, got {self.warmstart_pool_lr_mult}"
+            )
+        if not (0.0 <= self.warmstart_head_warmup_frac < 1.0):
+            raise SpecError(
+                "warmstart_head_warmup_frac must be in [0, 1), "
+                f"got {self.warmstart_head_warmup_frac}"
             )
         if self.max_seq_len < 2:
             raise SpecError(f"max_seq_len must be >= 2, got {self.max_seq_len}")

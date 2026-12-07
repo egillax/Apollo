@@ -12,7 +12,10 @@ import numpy as np
 import polars as pl
 from numpy.typing import NDArray
 
-from apollo._kernels.suffix_min import compute_suffix_min_targets
+from apollo._kernels.suffix_min import (
+    compute_open_vocab_tail_targets,
+    compute_suffix_min_targets,
+)
 from apollo.core.errors import DataError, VocabAlignmentError
 from apollo.core.specs import (
     BOS_ID,
@@ -593,21 +596,45 @@ class TimelineStore:
         if surv_spec is not None and n_clin > 0:
             d_sec = int(death_sec_arr[subj_idx]) if death_sec_arr is not None else INF_SEC
             obs_sec = self.subject_obs_end_sec(subj_idx)
-            anc_pos, anc_c_f16, next_dt_f16 = surv_spec.compute_chunk_targets(
-                store=self,
-                subj_idx=subj_idx,
-                s=s,
-                e=e,
-                t_chunk=t,
-                death_sec_subj=d_sec,
-                obs_end_sec_subj=obs_sec,
-                rng=rng,
-                code_remap=code_remap,
-                rollup_ancestors=rollup_ancestors,
-            )
-            out["surv_anc_pos"] = anc_pos
-            out["surv_c_days"] = anc_c_f16
-            out["surv_next_dt"] = next_dt_f16
+            if surv_spec.sample_gap or surv_spec.open_vocab_tail:
+                rich = surv_spec.compute_chunk_targets_rich(
+                    store=self,
+                    subj_idx=subj_idx,
+                    s=s,
+                    e=e,
+                    t_chunk=t,
+                    death_sec_subj=d_sec,
+                    obs_end_sec_subj=obs_sec,
+                    rng=rng,
+                    code_remap=code_remap,
+                    rollup_ancestors=rollup_ancestors,
+                )
+                out["surv_anc_pos"] = rich["anc_pos"]
+                out["surv_c_days"] = rich["c_days"]
+                out["surv_next_dt"] = rich["next_dt"]
+                if "anc_gap_min" in rich:
+                    out["surv_anc_gap_min"] = rich["anc_gap_min"]
+                if "anc_age_yrs" in rich:
+                    out["surv_anc_age_yrs"] = rich["anc_age_yrs"]
+                if "tail_codes" in rich:
+                    out["surv_tail_codes"] = rich["tail_codes"]
+                    out["surv_tail_dt"] = rich["tail_dt"]
+            else:
+                anc_pos, anc_c_f16, next_dt_f16 = surv_spec.compute_chunk_targets(
+                    store=self,
+                    subj_idx=subj_idx,
+                    s=s,
+                    e=e,
+                    t_chunk=t,
+                    death_sec_subj=d_sec,
+                    obs_end_sec_subj=obs_sec,
+                    rng=rng,
+                    code_remap=code_remap,
+                    rollup_ancestors=rollup_ancestors,
+                )
+                out["surv_anc_pos"] = anc_pos
+                out["surv_c_days"] = anc_c_f16
+                out["surv_next_dt"] = next_dt_f16
 
         return out
 
@@ -697,6 +724,12 @@ class SurvivalTargetSpec:
     crit_z_thresh: float = 2.5
     low_q_thresh: float = 0.10
     high_q_thresh: float = 0.90
+    val_quintiles: bool = False
+    sample_gap: bool = False
+    gap_prob: float = 0.5
+    max_gap_days: float = 30.0
+    open_vocab_tail: bool = False
+    max_tail_pos_per_anchor: int = 8
 
     @property
     def n_targets(self) -> int:
@@ -707,6 +740,22 @@ class SurvivalTargetSpec:
     def n_bins(self) -> int:
         """Number of piecewise-exponential time intervals ``K``."""
         return len(self.edges_days) - 1
+
+    @property
+    def n_lab_strata(self) -> int:
+        """Number of value strata per numeric lab target (5 quintiles or 4 tails)."""
+        return 5 if self.val_quintiles else 4
+
+    def open_vocab_mask(self) -> NDArray[np.bool_]:
+        """Boolean mask ``[V]`` of non-core clinical codes eligible for HT open-vocab survival."""
+        mask = np.ones(self.vocab_size, dtype=bool)
+        mask[: min(3, self.vocab_size)] = False
+        mask[self.code_to_slot >= 0] = False
+        mask[self.lab_to_base_slot >= 0] = False
+        for d in self.death_ids:
+            if 0 <= int(d) < self.vocab_size:
+                mask[int(d)] = False
+        return mask
 
     def to_meta_dict(self) -> dict[str, Any]:
         """Serialize target specification metadata into JSON-compatible dict."""
@@ -721,6 +770,12 @@ class SurvivalTargetSpec:
             "crit_z_thresh": float(self.crit_z_thresh),
             "low_q_thresh": float(self.low_q_thresh),
             "high_q_thresh": float(self.high_q_thresh),
+            "val_quintiles": bool(self.val_quintiles),
+            "sample_gap": bool(self.sample_gap),
+            "gap_prob": float(self.gap_prob),
+            "max_gap_days": float(self.max_gap_days),
+            "open_vocab_tail": bool(self.open_vocab_tail),
+            "max_tail_pos_per_anchor": int(self.max_tail_pos_per_anchor),
         }
 
     @classmethod
@@ -767,6 +822,12 @@ class SurvivalTargetSpec:
             crit_z_thresh=float(d.get("crit_z_thresh", 2.5)),
             low_q_thresh=float(d.get("low_q_thresh", 0.10)),
             high_q_thresh=float(d.get("high_q_thresh", 0.90)),
+            val_quintiles=bool(d.get("val_quintiles", False)),
+            sample_gap=bool(d.get("sample_gap", False)),
+            gap_prob=float(d.get("gap_prob", 0.5)),
+            max_gap_days=float(d.get("max_gap_days", 30.0)),
+            open_vocab_tail=bool(d.get("open_vocab_tail", False)),
+            max_tail_pos_per_anchor=int(d.get("max_tail_pos_per_anchor", 8)),
         )
 
     def compute_chunk_targets(
@@ -913,8 +974,226 @@ class SurvivalTargetSpec:
             crit_z_thresh=self.crit_z_thresh,
             low_q_thresh=self.low_q_thresh,
             high_q_thresh=self.high_q_thresh,
+            val_quintiles=self.val_quintiles,
         )
         return (a_j + 1).astype(np.int64), c_days_f16, next_dt_f16
+
+    def compute_chunk_targets_rich(
+        self,
+        *,
+        store: TimelineStore,
+        subj_idx: int,
+        s: int,
+        e: int,
+        t_chunk: NDArray[np.int64],
+        death_sec_subj: int,
+        obs_end_sec_subj: int,
+        rng: np.random.Generator | None = None,
+        code_remap: NDArray[np.int32] | None = None,
+        rollup_ancestors: bool = False,
+    ) -> dict[str, NDArray[Any]]:
+        """Apollo v4 target extraction with landmark-gap sampling and HT open-vocab tail."""
+        m_tot = self.n_targets
+        h_max = float(self.edges_days[-1])
+        n_clin = int(t_chunk.size)
+        p_max = int(self.max_tail_pos_per_anchor)
+
+        def _empty() -> dict[str, NDArray[Any]]:
+            res: dict[str, NDArray[Any]] = {
+                "anc_pos": np.zeros(0, dtype=np.int64),
+                "c_days": np.zeros(0, dtype=np.float32),
+                "next_dt": np.zeros((0, m_tot), dtype=np.float32),
+                "anc_gap_min": np.zeros(0, dtype=np.float32),
+                "anc_age_yrs": np.zeros(0, dtype=np.float32),
+            }
+            if self.open_vocab_tail:
+                res["tail_codes"] = np.zeros((0, p_max), dtype=np.int64)
+                res["tail_dt"] = np.full((0, p_max), np.inf, dtype=np.float32)
+            return res
+
+        if n_clin == 0 or m_tot == 0:
+            return _empty()
+
+        off1 = int(store.offsets[subj_idx + 1])
+        if store.obs_period_offsets is not None and store.obs_period_spans_sec is not None:
+            per_ev_obs_end = store.obs_end_sec_for_anchors(subj_idx, t_chunk)
+        else:
+            per_ev_obs_end = np.full(n_clin, int(obs_end_sec_subj), dtype=np.int64)
+        per_ev_cens = np.minimum(per_ev_obs_end, int(death_sec_subj))
+
+        is_ts_end = np.empty(n_clin, dtype=bool)
+        if n_clin > 1:
+            is_ts_end[:-1] = t_chunk[:-1] < t_chunk[1:]
+        is_ts_end[-1] = (e == off1) or (int(store.times_sec[e]) > int(t_chunk[-1]))
+
+        elig = is_ts_end & (t_chunk < death_sec_subj) & ((per_ev_cens - t_chunk) > 1)
+        elig_idx = np.flatnonzero(elig)
+        n_elig = int(elig_idx.size)
+        if n_elig == 0:
+            return _empty()
+
+        k_anc = min(n_elig, int(self.max_anchors_per_doc))
+        if k_anc < n_elig:
+            if rng is not None:
+                a_j = np.sort(rng.choice(elig_idx, size=k_anc, replace=False))
+            else:
+                a_j = elig_idx[np.linspace(0, n_elig - 1, k_anc, dtype=np.int64)]
+        else:
+            a_j = elig_idx
+
+        anc_t_sec = t_chunk[a_j]
+        anc_t_cens = per_ev_cens[a_j]
+        max_cens_subj = int(np.max(anc_t_cens))
+        s_fut = s + int(a_j[0]) + 1
+        gap_pad_sec = math.ceil(self.max_gap_days * SEC_PER_DAY) if self.sample_gap else 0
+        max_fut_sec = min(
+            max_cens_subj,
+            int(anc_t_sec[-1]) + math.ceil(h_max * SEC_PER_DAY) + gap_pad_sec + 1,
+        )
+        if s_fut < off1:
+            ts_rem = store.times_sec[s_fut:off1]
+            e_fut = s_fut + int(np.searchsorted(ts_rem, max_fut_sec, side="right"))
+        else:
+            e_fut = s_fut
+
+        if e_fut > s_fut:
+            fc_site = np.asarray(store.codes[s_fut:e_fut], dtype=np.int64)
+            ft = np.asarray(store.times_sec[s_fut:e_fut], dtype=np.int64)
+            fq = np.asarray(store.num_q[s_fut:e_fut], dtype=np.float32)
+            fz = (
+                np.zeros(0, dtype=np.float32)
+                if self.val_quintiles
+                else np.asarray(store.num_z[s_fut:e_fut], dtype=np.float32)
+            )
+            if code_remap is not None:
+                fc_mapped = code_remap[np.clip(fc_site, 0, code_remap.size - 1)].astype(np.int64)
+            else:
+                fc_mapped = fc_site
+            fc = np.clip(fc_mapped, 0, self.vocab_size - 1)
+            # Optional CSR ontology rollup for core targets
+            fc_raw_for_tail = fc
+            ft_raw_for_tail = ft
+            if (
+                rollup_ancestors
+                and store.ontology_indptr is not None
+                and store.ontology_ancestors is not None
+                and fc_site.size > 0
+            ):
+                indptr = store.ontology_indptr
+                ancs = store.ontology_ancestors
+                valid_c = (fc_site >= 0) & (fc_site < (indptr.size - 1))
+                c_safe = np.where(valid_c, fc_site, 0)
+                a0 = indptr[c_safe]
+                a1 = np.where(valid_c, indptr[c_safe + 1], a0)
+                cnts = (a1 - a0).astype(np.int64)
+                tot_anc = int(cnts.sum())
+                if tot_anc > 0:
+                    nz = np.flatnonzero(cnts > 0)
+                    nz_cnts = cnts[nz]
+                    nz_a0 = a0[nz]
+                    starts = np.repeat(nz_a0, nz_cnts)
+                    cum = np.cumsum(nz_cnts)
+                    group_start = np.repeat(cum - nz_cnts, nz_cnts)
+                    idx_in_anc = starts + (np.arange(tot_anc, dtype=np.int64) - group_start)
+                    raw_anc = ancs[idx_in_anc].astype(np.int64)
+                    if code_remap is not None:
+                        in_lut = (raw_anc >= 0) & (raw_anc < code_remap.size)
+                        anc_mapped = np.where(
+                            in_lut,
+                            code_remap[np.clip(raw_anc, 0, code_remap.size - 1)],
+                            UNK_ID,
+                        ).astype(np.int64)
+                    else:
+                        anc_mapped = raw_anc
+                    in_vocab = (anc_mapped >= 3) & (anc_mapped < self.vocab_size)
+                    anc_safe = np.where(in_vocab, anc_mapped, 0)
+                    anc_times = np.repeat(ft[nz], nz_cnts)
+                    keep_a = in_vocab & (self.code_to_slot[anc_safe] >= 0)
+                    if np.any(keep_a):
+                        ac_k = anc_safe[keep_a]
+                        at_k = anc_times[keep_a]
+                        fc = np.concatenate([fc, ac_k])
+                        ft = np.concatenate([ft, at_k])
+                        fq = np.concatenate([fq, np.full(ac_k.size, -1.0, dtype=np.float32)])
+                        if not self.val_quintiles:
+                            fz = np.concatenate([fz, np.zeros(ac_k.size, dtype=np.float32)])
+        else:
+            fc = np.zeros(0, dtype=np.int64)
+            ft = np.zeros(0, dtype=np.int64)
+            fq = np.zeros(0, dtype=np.float32)
+            fz = np.zeros(0, dtype=np.float32)
+            fc_raw_for_tail = fc
+            ft_raw_for_tail = ft
+
+        # Zero-leakage landmark-gap sampling strictly in [0, min(t_next - t_a, t_cens - t_a, cap)]
+        gap_sec = np.zeros(k_anc, dtype=np.int64)
+        if self.sample_gap and rng is not None and k_anc > 0:
+            if ft_raw_for_tail.size > 0:
+                nxt_pos = np.searchsorted(ft_raw_for_tail, anc_t_sec, side="right")
+                t_nxt = np.where(
+                    nxt_pos < ft_raw_for_tail.size,
+                    ft_raw_for_tail[np.minimum(nxt_pos, ft_raw_for_tail.size - 1)],
+                    anc_t_cens,
+                )
+                t_lim = np.minimum(t_nxt, anc_t_cens)
+            else:
+                t_lim = anc_t_cens
+            cap_sec = round(self.max_gap_days * SEC_PER_DAY)
+            max_g = np.minimum(np.maximum(0, t_lim - anc_t_sec - 60), cap_sec)
+            do_g = (max_g >= 60) & (rng.random(k_anc) < float(self.gap_prob))
+            if np.any(do_g):
+                log_lo = math.log(60.0)
+                log_hi = np.log(max_g[do_g].astype(np.float64))
+                u = rng.random(int(do_g.sum()))
+                g_draw = np.floor(np.exp(log_lo + u * np.maximum(0.0, log_hi - log_lo))).astype(
+                    np.int64
+                )
+                gap_sec[do_g] = np.clip(g_draw, 60, max_g[do_g])
+
+        anc_t_star = anc_t_sec + gap_sec
+        b_sec = int(store.birth_sec[subj_idx])
+        anc_age_yrs = np.clip(
+            (anc_t_star.astype(np.float64) - float(b_sec)) / SEC_PER_YEAR, 0.0, 120.0
+        ).astype(np.float32)
+        anc_gap_min = (gap_sec.astype(np.float64) / SEC_PER_MIN).astype(np.float32)
+
+        c_days_f32, next_dt_f32 = compute_suffix_min_targets(
+            anc_t_sec=anc_t_star,
+            t_cens_sec=anc_t_cens,
+            fut_codes=fc,
+            fut_times_sec=ft,
+            fut_num_q=fq,
+            fut_num_z=fz,
+            code_to_slot=self.code_to_slot,
+            lab_to_base_slot=self.lab_to_base_slot,
+            n_targets=m_tot,
+            h_max_days=h_max,
+            crit_z_thresh=self.crit_z_thresh,
+            low_q_thresh=self.low_q_thresh,
+            high_q_thresh=self.high_q_thresh,
+            val_quintiles=self.val_quintiles,
+        )
+        res_out: dict[str, NDArray[Any]] = {
+            "anc_pos": (a_j + 1).astype(np.int64),
+            "c_days": c_days_f32,
+            "next_dt": next_dt_f32,
+            "anc_gap_min": anc_gap_min,
+            "anc_age_yrs": anc_age_yrs,
+        }
+        if self.open_vocab_tail:
+            tc_arr, tdt_arr = compute_open_vocab_tail_targets(
+                anc_t_sec=anc_t_star,
+                t_cens_sec=anc_t_cens,
+                c_days_f32=c_days_f32,
+                fut_codes=fc_raw_for_tail,
+                fut_times_sec=ft_raw_for_tail,
+                open_vocab_mask=self.open_vocab_mask(),
+                h_max_days=h_max,
+                max_tail_pos=p_max,
+            )
+            res_out["tail_codes"] = tc_arr
+            res_out["tail_dt"] = tdt_arr
+        return res_out
 
 
 def build_survival_target_spec(
@@ -929,6 +1208,9 @@ def build_survival_target_spec(
     rollup_ontology: bool = False,
     low_q_thresh: float = 0.10,
     high_q_thresh: float = 0.90,
+    val_quintiles: bool = False,
+    sample_gap: bool = False,
+    open_vocab_tail: bool = False,
 ) -> SurvivalTargetSpec:
     """Build disjoint unique-patient-frequency survival target set strictly on the train split."""
     v = store.vocab_size
@@ -995,9 +1277,10 @@ def build_survival_target_spec(
         t_codes.append(c)
         t_tails.append(0)
         t_is_death.append(False)
+    lab_tail_ids = (1, 2, 3, 4, 5) if val_quintiles else (1, 2, 3, 4)
     for c in lab_cids:
         lab_to_base[c] = len(t_codes)
-        for tail_id in (1, 2, 3, 4):
+        for tail_id in lab_tail_ids:
             t_codes.append(c)
             t_tails.append(tail_id)
             t_is_death.append(False)
@@ -1014,4 +1297,7 @@ def build_survival_target_spec(
         max_anchors_per_doc=int(max_anchors_per_doc),
         low_q_thresh=float(low_q_thresh),
         high_q_thresh=float(high_q_thresh),
+        val_quintiles=bool(val_quintiles),
+        sample_gap=bool(sample_gap),
+        open_vocab_tail=bool(open_vocab_tail),
     )

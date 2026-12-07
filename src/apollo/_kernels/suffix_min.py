@@ -23,6 +23,7 @@ def compute_suffix_min_targets(
     crit_z_thresh: float = 2.5,
     low_q_thresh: float = 0.10,
     high_q_thresh: float = 0.90,
+    val_quintiles: bool = False,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
     """Compute exact death- and observation-period-censored earliest time-to-event per anchor.
 
@@ -46,6 +47,7 @@ def compute_suffix_min_targets(
         crit_z_thresh: Robust z-score threshold for critical tails (default ``2.5``).
         low_q_thresh: Quantile threshold for low tail (default ``0.10``).
         high_q_thresh: Quantile threshold for high tail (default ``0.90``).
+        val_quintiles: If True, bucket labs into 5 disjoint clinical value strata.
 
     Returns:
         Tuple ``(c_days_f32, next_dt_f32)`` with shapes ``(K,)`` and ``(K, M)``.
@@ -87,16 +89,30 @@ def compute_suffix_min_targets(
             lb = lab_to_base_slot[fut_codes]
             has_lab = valid_t & (lb >= 0) & (fut_num_q >= 0.0)
             if np.any(has_lab):
-                for offset, cond in (
-                    (0, fut_num_z <= -crit_z_thresh),
-                    (1, fut_num_q <= low_q_thresh),
-                    (2, fut_num_q >= high_q_thresh),
-                    (3, fut_num_z >= crit_z_thresh),
-                ):
-                    ml = has_lab & cond
-                    if np.any(ml):
-                        ev_t_parts.append(fut_times_sec[ml])
-                        ev_id_parts.append(lb[ml].astype(np.int64) + offset)
+                if val_quintiles:
+                    # Single-pass 5 strictly disjoint clinical value strata:
+                    # [0,0.10)->0 (crit low), [0.10,0.25)->1 (low), [0.25,0.75)->2 (normal),
+                    # [0.75,0.90)->3 (high), [0.90,1.0]->4 (crit high)
+                    fq_l = fut_num_q[has_lab]
+                    q_bin = (
+                        (fq_l >= 0.10).astype(np.int64)
+                        + (fq_l >= 0.25).astype(np.int64)
+                        + (fq_l >= 0.75).astype(np.int64)
+                        + (fq_l >= 0.90).astype(np.int64)
+                    )
+                    ev_t_parts.append(fut_times_sec[has_lab])
+                    ev_id_parts.append(lb[has_lab].astype(np.int64) + q_bin)
+                else:
+                    for offset, cond in (
+                        (0, fut_num_z <= -crit_z_thresh),
+                        (1, fut_num_q <= low_q_thresh),
+                        (2, fut_num_q >= high_q_thresh),
+                        (3, fut_num_z >= crit_z_thresh),
+                    ):
+                        ml = has_lab & cond
+                        if np.any(ml):
+                            ev_t_parts.append(fut_times_sec[ml])
+                            ev_id_parts.append(lb[ml].astype(np.int64) + offset)
 
             if ev_t_parts:
                 ev_t = np.concatenate(ev_t_parts) if len(ev_t_parts) > 1 else ev_t_parts[0]
@@ -124,3 +140,80 @@ def compute_suffix_min_targets(
     )
     next_dt_f32 = np.where(within, dt_obs_f32, np.float32(np.inf)).astype(np.float32)
     return c_days_f32, next_dt_f32
+
+
+def compute_open_vocab_tail_targets(
+    *,
+    anc_t_sec: NDArray[np.int64],
+    t_cens_sec: int | NDArray[np.int64],
+    c_days_f32: NDArray[np.float32],
+    fut_codes: NDArray[np.int64],
+    fut_times_sec: NDArray[np.int64],
+    open_vocab_mask: NDArray[np.bool_],
+    h_max_days: float,
+    max_tail_pos: int = 8,
+) -> tuple[NDArray[np.int64], NDArray[np.float32]]:
+    """Extract earliest per-anchor open-vocabulary tail code positives ``([K, P], [K, P])``.
+
+    For each anchor ``a``, finds up to ``max_tail_pos`` distinct future tail codes (where
+    ``open_vocab_mask[code] == True``) occurring strictly after ``anc_t_sec[a]`` and within
+    ``min(t_cens_sec[a], anc_t_sec[a] + h_max_days)``. Padded slots carry ``code = 0`` and
+    ``dt = np.inf``.
+    """
+    k_anc = int(anc_t_sec.size)
+    p_max = int(max_tail_pos)
+    tail_codes = np.zeros((k_anc, p_max), dtype=np.int64)
+    tail_dt = np.full((k_anc, p_max), np.inf, dtype=np.float32)
+    if k_anc == 0 or p_max <= 0 or fut_codes.size == 0:
+        return tail_codes, tail_dt
+
+    t_cens_arr = (
+        np.asarray(t_cens_sec, dtype=np.int64)
+        if isinstance(t_cens_sec, np.ndarray)
+        else np.full(k_anc, int(t_cens_sec), dtype=np.int64)
+    )
+    max_t_cens = int(np.max(t_cens_arr))
+    in_bounds = (fut_codes >= 0) & (fut_codes < open_vocab_mask.size)
+    safe_c = np.where(in_bounds, fut_codes, 0)
+    mt = (
+        in_bounds
+        & open_vocab_mask[safe_c]
+        & (fut_times_sec > int(anc_t_sec[0]))
+        & (fut_times_sec <= max_t_cens)
+    )
+    if not np.any(mt):
+        return tail_codes, tail_dt
+
+    tc_f = fut_codes[mt]
+    tt_f = fut_times_sec[mt]
+    # Keep sorted by timestamp so first occurrence of each code after anc_t_sec[a] is earliest
+    if tt_f.size > 1 and np.any(tt_f[1:] < tt_f[:-1]):
+        order = np.argsort(tt_f, kind="mergesort")
+        tc_f = tc_f[order]
+        tt_f = tt_f[order]
+
+    h_max_sec = int(np.ceil(h_max_days * SEC_PER_DAY))
+    for a_i in range(k_anc):
+        ta = int(anc_t_sec[a_i])
+        t_lim = min(int(t_cens_arr[a_i]), ta + h_max_sec)
+        if t_lim <= ta:
+            continue
+        lo = int(np.searchsorted(tt_f, ta, side="right"))
+        hi = int(np.searchsorted(tt_f, t_lim, side="right"))
+        if hi <= lo:
+            continue
+        seen_c: set[int] = set()
+        n_found = 0
+        c_cap = float(c_days_f32[a_i])
+        for j in range(lo, hi):
+            cid = int(tc_f[j])
+            if cid in seen_c:
+                continue
+            seen_c.add(cid)
+            dt_d = min(max((float(tt_f[j] - ta)) / SEC_PER_DAY, 1e-4), c_cap)
+            tail_codes[a_i, n_found] = cid
+            tail_dt[a_i, n_found] = np.float32(dt_d)
+            n_found += 1
+            if n_found >= p_max:
+                break
+    return tail_codes, tail_dt

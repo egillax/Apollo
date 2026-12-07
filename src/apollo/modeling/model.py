@@ -25,6 +25,7 @@ from apollo.modeling.objectives._utils import (
     zero_params_touch,
 )
 from apollo.modeling.objectives.unified_gen_surv import (
+    ApolloQuerySurvHead,
     HLGaussNumericHead,
     HurdleHLGaussDtHead,
     UnifiedPESurvivalHead,
@@ -142,14 +143,35 @@ class ApolloFoundationModel(nn.Module):
             self.next_t_proj = None
 
         if spec.use_survival_head and spec.surv_n_targets > 0:
-            self.surv_head: UnifiedPESurvivalHead | None = UnifiedPESurvivalHead(
-                spec.hidden_size,
-                n_targets=spec.surv_n_targets,
-                edges_days=spec.surv_edges_days,
-                rank=spec.surv_rank,
-                soft_code_emb_grad=0.2 if spec.use_obj_num_v3 else 0.0,
-                log_haz_min=-25.0 if spec.use_obj_num_v3 else -15.0,
-            )
+            if spec.use_query_surv:
+                self.surv_head: UnifiedPESurvivalHead | ApolloQuerySurvHead | None = (
+                    ApolloQuerySurvHead(
+                        spec.hidden_size,
+                        vocab_size=spec.vocab_size,
+                        n_targets=spec.surv_n_targets,
+                        time_cond_dim=spec.time_dim,
+                        edges_days=spec.surv_edges_days,
+                        rank=spec.surv_rank,
+                        n_queries=spec.query_surv_n_queries,
+                        d_q=spec.query_surv_dq,
+                        d_v=spec.query_surv_dv,
+                        n_tail_roles=6 if spec.surv_val_quintiles else 5,
+                        soft_code_emb_grad=0.2 if spec.use_obj_num_v3 else 0.0,
+                        log_haz_min=-25.0 if spec.use_obj_num_v3 else -15.0,
+                        open_vocab=spec.surv_open_vocab,
+                        open_vocab_weight=spec.query_surv_open_vocab_weight,
+                        open_vocab_neg=spec.query_surv_open_vocab_neg,
+                    )
+                )
+            else:
+                self.surv_head = UnifiedPESurvivalHead(
+                    spec.hidden_size,
+                    n_targets=spec.surv_n_targets,
+                    edges_days=spec.surv_edges_days,
+                    rank=spec.surv_rank,
+                    soft_code_emb_grad=0.2 if spec.use_obj_num_v3 else 0.0,
+                    log_haz_min=-25.0 if spec.use_obj_num_v3 else -15.0,
+                )
         else:
             self.surv_head = None
 
@@ -182,16 +204,29 @@ class ApolloFoundationModel(nn.Module):
         return h
 
     def forward(
-        self, batch: PackedBatch, *, surv_weight: float = 1.0
+        self,
+        batch: PackedBatch,
+        *,
+        surv_weight: float = 1.0,
+        return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Forward entrypoint for DDP-compatible pretraining loss computation."""
-        return self.pretrain_loss(batch, surv_weight=surv_weight)
+        return self.pretrain_loss(batch, surv_weight=surv_weight, return_metrics=return_metrics)
 
     def pretrain_loss(
-        self, batch: PackedBatch, *, surv_weight: float = 1.0
+        self,
+        batch: PackedBatch,
+        *,
+        surv_weight: float = 1.0,
+        return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Compute exact two-term strictly proper pretraining loss ``L_event + w * L_surv``."""
-        h = self.encode(batch)
+        is_qsurv = isinstance(self.surv_head, ApolloQuerySurvHead)
+        if is_qsurv:
+            h, x0 = self.encode(batch, return_x0=True)
+        else:
+            h = self.encode(batch)
+            x0 = None
         h_in = h[0, :-1]
         tgt_code = batch.code[0, 1:]
         keep = (tgt_code != PAD_ID) & (batch.position_ids[0, 1:] != 0) & (~batch.is_prefix[0, 1:])
@@ -266,7 +301,9 @@ class ApolloFoundationModel(nn.Module):
             loss_val_sum = self.val_head.forward_loss_sum(
                 h_val, c_emb, batch.num_z[0, 1:][keep][has_v_in_k]
             )
-            loss_val_per_num = float(loss_val_sum.detach()) / float(n_num)
+            loss_val_per_num = (
+                float(loss_val_sum.detach()) / float(n_num) if return_metrics else 0.0
+            )
             if v3_obj:
                 loss_val = float(self.spec.val_loss_weight) * (loss_val_sum / float(n_num))
             else:
@@ -277,25 +314,31 @@ class ApolloFoundationModel(nn.Module):
 
         loss_event = loss_code + loss_val + loss_dt
         total = loss_event
+        loss_surv_t: torch.Tensor | None = None
+        if self.surv_head is not None and surv_weight > 0.0:
+            if isinstance(self.surv_head, ApolloQuerySurvHead):
+                loss_surv_t = self.surv_head.forward_loss(
+                    h, batch, self.input_emb.code_emb.weight, x0=x0, time_plr=self.time_plr
+                )
+            else:
+                loss_surv_t = self.surv_head.forward_loss(h, batch, self.input_emb.code_emb.weight)
+            total = total + float(surv_weight) * loss_surv_t
+        elif self.surv_head is not None:
+            total = total + zero_params_touch(h, self.surv_head)
+
+        if not return_metrics:
+            return total, {"n_tok": float(n_k)}
+
         metrics: dict[str, float] = {
+            "loss_total": float(total.detach()),
             "loss_event": float(loss_event.detach()),
             "loss_code": float(loss_code.detach()),
             "loss_val": float(loss_val.detach()),
             "loss_val_per_num": loss_val_per_num,
             "loss_dt": float(loss_dt.detach()),
+            "loss_surv": float(loss_surv_t.detach()) if loss_surv_t is not None else 0.0,
             "n_tok": float(n_k),
         }
-
-        if self.surv_head is not None and surv_weight > 0.0:
-            loss_surv = self.surv_head.forward_loss(h, batch, self.input_emb.code_emb.weight)
-            total = total + float(surv_weight) * loss_surv
-            metrics["loss_surv"] = float(loss_surv.detach())
-        else:
-            if self.surv_head is not None:
-                total = total + zero_params_touch(h, self.surv_head)
-            metrics["loss_surv"] = 0.0
-
-        metrics["loss_total"] = float(total.detach())
         return total, metrics
 
     @torch.no_grad()
@@ -306,21 +349,35 @@ class ApolloFoundationModel(nn.Module):
         horizon_days: float,
         competing_death: bool = False,
         target_slots: Sequence[int] | None = None,
+        target_pairs: Sequence[tuple[int, int]] | None = None,
         use_pred_gap: bool = True,
     ) -> torch.Tensor:
         """1-pass zero-shot analytical event probabilities at ``horizon_days``.
 
-        When ``use_pred_gap=True`` (default), integrates hazards over the conditional window
-        ``(g, g + T]`` where ``g = batch.pred_gap_min / 1440`` is the elapsed time between the
-        patient's last recorded event and prediction time. When ``target_slots`` is provided,
-        sums cause-specific hazards across ``target_slots`` inside the competing-risk integral
-        and returns ``[B]``; otherwise returns ``[B, M]``.
+        Supports both core ``target_slots`` and (for ``ApolloQuerySurvHead``) open-vocabulary
+        ``target_pairs`` of arbitrary ``(code_id, tail_id)`` concepts!
         """
         if self.surv_head is None:
             raise SpecError(
                 "predict_zeroshot_risk requires a model trained with use_survival_head=True"
             )
         dev = batch.code.device
+        if isinstance(self.surv_head, ApolloQuerySurvHead):
+            with torch.amp.autocast(
+                device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")
+            ):
+                h, x0 = self.encode(batch, return_x0=True)
+            return self.surv_head.predict_risk(
+                h,
+                x0,
+                batch,
+                self.input_emb.code_emb.weight,
+                horizon_days=horizon_days,
+                time_plr=self.time_plr,
+                competing_death=competing_death,
+                target_slots=target_slots,
+                target_pairs=target_pairs,
+            )
         with torch.amp.autocast(
             device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")
         ):

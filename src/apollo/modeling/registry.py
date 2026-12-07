@@ -22,7 +22,7 @@ FoundationModel = (
 def build_model(spec: ModelSpec) -> FoundationModel:
     """Instantiate the exact foundation model class for ``spec.recipe_name``."""
     name = spec.recipe_name
-    if name in ("unified_v2", "unified_v3"):
+    if name in ("unified_v2", "unified_v3", "unified_v4"):
         return ApolloFoundationModel(spec)
     if name in ("clmbr_t", "cehr_gpt", "ethos"):
         return CausalLMFoundationModel(spec)

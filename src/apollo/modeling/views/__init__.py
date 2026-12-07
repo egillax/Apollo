@@ -16,6 +16,7 @@ from apollo.modeling.views.continuous import (
     ContinuousDownstreamDataset,
     ContinuousPretrainDataset,
     estimate_null_survival_stats,
+    estimate_tail_survival_stats,
 )
 from apollo.modeling.views.delphi import DelphiDownstreamDataset, DelphiPretrainDataset
 from apollo.modeling.views.every_query import (
@@ -61,7 +62,7 @@ def build_pretrain_dataset(
     """Instantiate the recipe-appropriate pretraining dataset over ``store``."""
     base_v = spec.base_vocab_size if spec.base_vocab_size > 0 else store.vocab_size
     name = spec.recipe_name
-    if name in ("unified_v2", "unified_v3"):
+    if name in ("unified_v2", "unified_v3", "unified_v4"):
         return ContinuousPretrainDataset(
             store,
             max_seq_len=max_seq_len,
@@ -134,7 +135,7 @@ def build_downstream_dataset(
     """Instantiate the recipe-appropriate causal downstream cohort dataset."""
     base_v = spec.base_vocab_size if spec.base_vocab_size > 0 else store.vocab_size
     name = spec.recipe_name
-    if name in ("unified_v2", "unified_v3"):
+    if name in ("unified_v2", "unified_v3", "unified_v4"):
         return ContinuousDownstreamDataset(
             store, cohort, max_seq_len=max_seq_len, code_remap=code_remap
         )
@@ -195,5 +196,6 @@ __all__: list[str] = [
     "build_downstream_dataset",
     "build_pretrain_dataset",
     "estimate_null_survival_stats",
+    "estimate_tail_survival_stats",
 ]
 del Any

@@ -30,9 +30,15 @@ from apollo.engine.ddp import (
 from apollo.modeling.io import save_checkpoint
 from apollo.modeling.model import ApolloFoundationModel
 from apollo.modeling.objectives.motor import MotorFoundationModel
+from apollo.modeling.objectives.unified_gen_surv import ApolloQuerySurvHead
 from apollo.modeling.packing import PackedBatchSampler, collate_packed
 from apollo.modeling.registry import FoundationModel, build_model
-from apollo.modeling.views import build_pretrain_dataset, estimate_null_survival_stats
+from apollo.modeling.views import (
+    ContinuousPretrainDataset,
+    build_pretrain_dataset,
+    estimate_null_survival_stats,
+    estimate_tail_survival_stats,
+)
 from apollo.modeling.views.every_query import EveryQueryPretrainDataset
 
 
@@ -195,10 +201,12 @@ def run_pretrain(
         # Compute survival target spec & null stats once on rank 0, then broadcast across DDP ranks
         surv_spec: SurvivalTargetSpec | None = None
         null_stats: dict[str, Any] | None = None
+        tail_stats: dict[str, Any] | None = None
         if model_spec.use_survival_head:
             is_motor = model_spec.recipe_name == "motor"
             n_lab = 0 if is_motor else pretrain_spec.surv_lab_targets
             use_v3_surv = (not is_motor) and bool(model_spec.use_obj_num_v3)
+            use_q_surv = (not is_motor) and bool(model_spec.use_query_surv)
             rollup_ont = (
                 bool(model_spec.motor_hierarchical)
                 if is_motor
@@ -214,6 +222,9 @@ def run_pretrain(
                     rollup_ontology=rollup_ont,
                     low_q_thresh=0.20 if use_v3_surv else 0.10,
                     high_q_thresh=0.80 if use_v3_surv else 0.90,
+                    val_quintiles=bool(use_q_surv and model_spec.surv_val_quintiles),
+                    sample_gap=bool(use_q_surv and model_spec.surv_sample_gap),
+                    open_vocab_tail=bool(use_q_surv and model_spec.surv_open_vocab),
                 )
                 if surv_spec.n_targets > 0:
                     null_stats = estimate_null_survival_stats(
@@ -226,10 +237,19 @@ def run_pretrain(
                         death_weight_share=0.08 if use_v3_surv else 0.0,
                         log_haz_min=-25.0 if use_v3_surv else -15.0,
                     )
+                    if use_q_surv and model_spec.surv_open_vocab:
+                        tail_stats = estimate_tail_survival_stats(
+                            tr_store,
+                            surv_spec,
+                            max_seq_len=pretrain_spec.max_seq_len,
+                            seed=pretrain_spec.seed + 202,
+                            log_haz_min=-25.0 if use_v3_surv else -15.0,
+                        )
             if dctx.distributed:
                 payload: list[Any] = [
                     surv_spec.to_meta_dict() if surv_spec is not None else None,
                     null_stats,
+                    tail_stats,
                 ]
                 dist.broadcast_object_list(payload, src=0)
                 if not dctx.is_main:
@@ -239,6 +259,7 @@ def run_pretrain(
                         else None
                     )
                     null_stats = payload[1]
+                    tail_stats = payload[2]
             eff_spec = replace(
                 model_spec,
                 vocab_size=eff_vocab,
@@ -268,6 +289,8 @@ def run_pretrain(
             and surv_spec is not None
         ):
             base_model.surv_head.set_spec_and_null_stats(surv_spec, null_stats)
+            if isinstance(base_model.surv_head, ApolloQuerySurvHead) and tail_stats is not None:
+                base_model.surv_head.set_tail_stats(tail_stats)
         if (
             isinstance(base_model, MotorFoundationModel)
             and tr_store.has_ontology
@@ -390,17 +413,41 @@ def run_pretrain(
                 flush=True,
             )
 
-        while tokens_seen < pretrain_spec.target_tokens:
-            epoch += 1
-            tokens_before_epoch = tokens_seen
-            tr_ds.set_epoch(epoch)
-            tr_sampler.set_epoch(epoch)
-            tr_loader = DataLoader(
+        snap_targets = sorted({int(t) for t in pretrain_spec.snapshot_tokens if int(t) > 0})
+        snap_saved: set[int] = set()
+        use_persist_tr = (
+            isinstance(tr_ds, ContinuousPretrainDataset) and pretrain_spec.num_workers > 0
+        )
+        tr_loader_persist: DataLoader[Any] | None = (
+            DataLoader(
                 tr_ds,
                 batch_sampler=tr_sampler,
                 num_workers=pretrain_spec.num_workers,
                 pin_memory=(dctx.device.type == "cuda"),
                 collate_fn=collate_fn,
+                persistent_workers=True,
+                prefetch_factor=4,
+            )
+            if use_persist_tr
+            else None
+        )
+        is_apollo_model = isinstance(base_model, ApolloFoundationModel)
+
+        while tokens_seen < pretrain_spec.target_tokens:
+            epoch += 1
+            tokens_before_epoch = tokens_seen
+            tr_ds.set_epoch(epoch)
+            tr_sampler.set_epoch(epoch)
+            tr_loader = (
+                tr_loader_persist
+                if tr_loader_persist is not None
+                else DataLoader(
+                    tr_ds,
+                    batch_sampler=tr_sampler,
+                    num_workers=pretrain_spec.num_workers,
+                    pin_memory=(dctx.device.type == "cuda"),
+                    collate_fn=collate_fn,
+                )
             )
             model.train()
             for batch in tr_loader:
@@ -418,6 +465,7 @@ def run_pretrain(
                 for pg in opt.param_groups:
                     pg["lr"] = pretrain_spec.lr * mult
 
+                want_log = step % pretrain_spec.log_every == 0 or step == 1
                 bg = batch.to(dctx.device)
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast(
@@ -425,7 +473,12 @@ def run_pretrain(
                     dtype=torch.bfloat16,
                     enabled=(dctx.device.type == "cuda"),
                 ):
-                    loss, m = model(bg, surv_weight=pretrain_spec.surv_weight)
+                    if is_apollo_model:
+                        loss, m = model(
+                            bg, surv_weight=pretrain_spec.surv_weight, return_metrics=want_log
+                        )
+                    else:
+                        loss, m = model(bg, surv_weight=pretrain_spec.surv_weight)
                 any_bad = all_reduce_scalar(
                     0.0 if bool(torch.isfinite(loss).item()) else 1.0, dctx, average=False
                 )
@@ -456,21 +509,18 @@ def run_pretrain(
                     continue
 
                 loss.backward()
-                # Inspect offending parameter names BEFORE clip_grad_norm_ can multiply grads by NaN
-                bad_names = _find_non_finite_grad_names(base_model)
-                grad_norm = (
-                    torch.tensor(float("nan"), device=dctx.device)
-                    if bad_names
-                    else torch.nn.utils.clip_grad_norm_(
-                        base_model.parameters(), pretrain_spec.grad_clip
-                    )
+                # Single-sync non-finite guard via fused clip_grad_norm_ (avoids per-param sync)
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    base_model.parameters(), pretrain_spec.grad_clip
                 )
+                grad_ok = bool(torch.isfinite(grad_norm).item())
                 any_bad_grad = all_reduce_scalar(
-                    0.0 if (not bad_names and bool(torch.isfinite(grad_norm).item())) else 1.0,
+                    0.0 if grad_ok else 1.0,
                     dctx,
                     average=False,
                 )
                 if any_bad_grad > 0.0:
+                    bad_names = _find_non_finite_grad_names(base_model) if not grad_ok else []
                     nan_streak += 1
                     if dctx.is_main:
                         print(
@@ -492,7 +542,7 @@ def run_pretrain(
                 step_tok = int(all_reduce_scalar(float(m["n_tok"]), dctx, average=False))
                 tokens_seen += step_tok
 
-                if step % pretrain_spec.log_every == 0 or step == 1:
+                if want_log:
                     mean_loss_tot = all_reduce_scalar(float(m["loss_total"]), dctx, average=True)
                     if dctx.is_main:
                         elapsed = max(1e-3, time.perf_counter() - t0)
@@ -514,6 +564,32 @@ def run_pretrain(
                             f"dt={rec['loss_dt']:.4f} surv={rec['loss_surv']:.4f}",
                             flush=True,
                         )
+
+                for st_tok in snap_targets:
+                    if st_tok not in snap_saved and tokens_seen >= st_tok:
+                        snap_saved.add(st_tok)
+                        if dctx.is_main:
+                            snap_lbl = (
+                                f"tok_{st_tok // 1_000_000}M"
+                                if st_tok >= 1_000_000
+                                else f"tok_{st_tok}"
+                            )
+                            snap_dir = od / "snapshots" / snap_lbl
+                            save_checkpoint(
+                                base_model,
+                                snap_dir,
+                                surv_spec=surv_spec,
+                                vocab_df=tr_store.vocab_df,
+                                numeric_stats_df=tr_store.numeric_stats_df,
+                                metrics=_json_safe(best_val_metrics),
+                                extra_meta={"step": step, "tokens_seen": tokens_seen},
+                            )
+                            print(
+                                f"[pretrain SNAPSHOT] saved {snap_dir} at step={step} "
+                                f"tok={tokens_seen / 1e6:.1f}M",
+                                flush=True,
+                            )
+                        barrier(dctx)
 
                 if (
                     step % pretrain_spec.eval_every == 0
