@@ -188,6 +188,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--warmstart-pool-lr-mult", type=float, default=0.1)
     p_ad.add_argument("--warmstart-head-warmup-frac", type=float, default=0.15)
     p_ad.add_argument("--probe-patience", type=int, default=None)
+    p_ad.add_argument("--lr-probe", type=float, default=1e-3)
+    p_ad.add_argument("--lr-backbone", type=float, default=1e-5)
+    p_ad.add_argument("--lr-head", type=float, default=1e-5)
+    p_ad.add_argument("--lr-attn", type=float, default=None)
+    p_ad.add_argument("--llrd", type=float, default=0.90)
+    p_ad.add_argument("--ft-epochs", type=int, default=2)
+    p_ad.add_argument("--ft-max-epochs", type=int, default=3)
     p_ad.add_argument("--calibrated-early-stop", action="store_true")
     p_ad.add_argument("--l2-sp", type=float, default=0.0)
     p_ad.add_argument("--ema-decay", type=float, default=0.0)
@@ -259,6 +266,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--warmstart-pool-lr-mult", type=float, default=0.1)
     p_bm.add_argument("--warmstart-head-warmup-frac", type=float, default=0.15)
     p_bm.add_argument("--probe-patience", type=int, default=None)
+    p_bm.add_argument("--lr-probe", type=float, default=1e-3)
+    p_bm.add_argument("--lr-backbone", type=float, default=1e-5)
+    p_bm.add_argument("--lr-head", type=float, default=1e-5)
+    p_bm.add_argument("--lr-attn", type=float, default=None)
+    p_bm.add_argument("--llrd", type=float, default=0.90)
+    p_bm.add_argument("--ft-epochs", type=int, default=2)
+    p_bm.add_argument("--ft-max-epochs", type=int, default=3)
     p_bm.add_argument("--calibrated-early-stop", action="store_true")
     p_bm.add_argument("--l2-sp", type=float, default=0.0)
     p_bm.add_argument("--ema-decay", type=float, default=0.0)
@@ -456,6 +470,13 @@ def main(argv: list[str] | None = None) -> int:
             warmstart_pool_lr_mult=float(args.warmstart_pool_lr_mult),
             warmstart_head_warmup_frac=float(args.warmstart_head_warmup_frac),
             probe_patience=(None if args.probe_patience is None else int(args.probe_patience)),
+            lr_probe=float(args.lr_probe),
+            lr_backbone=float(args.lr_backbone),
+            lr_head=float(args.lr_head),
+            lr_attn=(None if args.lr_attn is None else float(args.lr_attn)),
+            llrd=float(args.llrd),
+            ft_epochs=int(args.ft_epochs),
+            ft_max_epochs=int(args.ft_max_epochs),
             calibrated_early_stop=bool(args.calibrated_early_stop),
             l2_sp=float(args.l2_sp),
             ema_decay=float(args.ema_decay),
@@ -554,6 +575,13 @@ def main(argv: list[str] | None = None) -> int:
             warmstart_pool_lr_mult=float(args.warmstart_pool_lr_mult),
             warmstart_head_warmup_frac=float(args.warmstart_head_warmup_frac),
             probe_patience=(None if args.probe_patience is None else int(args.probe_patience)),
+            lr_probe=float(args.lr_probe),
+            lr_backbone=float(args.lr_backbone),
+            lr_head=float(args.lr_head),
+            lr_attn=(None if args.lr_attn is None else float(args.lr_attn)),
+            llrd=float(args.llrd),
+            ft_epochs=int(args.ft_epochs),
+            ft_max_epochs=int(args.ft_max_epochs),
             calibrated_early_stop=bool(args.calibrated_early_stop),
             l2_sp=float(args.l2_sp),
             ema_decay=float(args.ema_decay),
