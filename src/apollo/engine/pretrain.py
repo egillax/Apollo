@@ -567,7 +567,7 @@ def run_pretrain(
                             "tok_per_s": tps,
                             "cum_tok_per_s": cum_tps,
                             "ms_per_step": ms_step,
-                            "data_ms_per_step": data_ms,
+                            "data_wait_ms": data_ms,
                             **{k: round(float(v), 5) for k, v in m.items()},
                             "loss_total": round(mean_loss_tot, 5),
                         }
@@ -575,7 +575,8 @@ def run_pretrain(
                             fh.write(json.dumps(_json_safe(rec), allow_nan=False) + "\n")
                         print(
                             f"[pretrain] step={step}/{est_steps} tok={tokens_seen / 1e6:.1f}M "
-                            f"({tps / 1e3:.1f}k tok/s | {ms_step:.0f}ms/st | data={data_ms:.0f}ms) "
+                            f"({tps / 1e3:.1f}k tok/s | {ms_step:.0f}ms/st | "
+                            f"data_wait={data_ms:.0f}ms) "
                             f"loss={rec['loss_total']:.4f} "
                             f"code={rec['loss_code']:.4f} val={rec['loss_val']:.4f} "
                             f"dt={rec['loss_dt']:.4f} surv={rec['loss_surv']:.4f}",
