@@ -355,7 +355,7 @@ def test_adapt_structured_ep_smooth_ft_binary_and_competing_risk(tmp_path: Path)
 def test_prognos_structured_ep_save_and_reload(tmp_path: Path) -> None:
     """Prognos bridge fits, saves, and reloads readout='structured_ep' + post_warmup_ema=True."""
     pytest.importorskip("prognos")
-    from prognos import Features, TrainingData
+    from prognos.extend import Features, TrainingData
 
     from apollo.bridge.prognos import ApolloBinaryEstimator
 

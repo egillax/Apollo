@@ -432,6 +432,10 @@ def run_pretrain(
             else None
         )
         is_apollo_model = isinstance(base_model, ApolloFoundationModel)
+        t_win = time.perf_counter()
+        win_tok = 0
+        win_steps = 0
+        win_data_s = 0.0
 
         while tokens_seen < pretrain_spec.target_tokens:
             epoch += 1
@@ -450,7 +454,9 @@ def run_pretrain(
                 )
             )
             model.train()
+            t_wait0 = time.perf_counter()
             for batch in tr_loader:
+                win_data_s += max(0.0, time.perf_counter() - t_wait0)
                 if tokens_seen >= pretrain_spec.target_tokens:
                     break
                 step += 1
@@ -541,17 +547,27 @@ def run_pretrain(
 
                 step_tok = int(all_reduce_scalar(float(m["n_tok"]), dctx, average=False))
                 tokens_seen += step_tok
+                win_tok += step_tok
+                win_steps += 1
 
                 if want_log:
                     mean_loss_tot = all_reduce_scalar(float(m["loss_total"]), dctx, average=True)
+                    now_t = time.perf_counter()
                     if dctx.is_main:
-                        elapsed = max(1e-3, time.perf_counter() - t0)
-                        tps = round(tokens_seen / elapsed, 1)
+                        win_elapsed = max(1e-3, now_t - t_win)
+                        cum_elapsed = max(1e-3, now_t - t0)
+                        tps = round(win_tok / win_elapsed, 1)
+                        cum_tps = round(tokens_seen / cum_elapsed, 1)
+                        ms_step = round(1000.0 * win_elapsed / max(1, win_steps), 1)
+                        data_ms = round(1000.0 * win_data_s / max(1, win_steps), 1)
                         rec = {
                             "type": "train",
                             "step": step,
                             "tokens_seen": tokens_seen,
                             "tok_per_s": tps,
+                            "cum_tok_per_s": cum_tps,
+                            "ms_per_step": ms_step,
+                            "data_ms_per_step": data_ms,
                             **{k: round(float(v), 5) for k, v in m.items()},
                             "loss_total": round(mean_loss_tot, 5),
                         }
@@ -559,11 +575,16 @@ def run_pretrain(
                             fh.write(json.dumps(_json_safe(rec), allow_nan=False) + "\n")
                         print(
                             f"[pretrain] step={step}/{est_steps} tok={tokens_seen / 1e6:.1f}M "
-                            f"({tps / 1e3:.1f}k tok/s) loss={rec['loss_total']:.4f} "
+                            f"({tps / 1e3:.1f}k tok/s | {ms_step:.0f}ms/st | data={data_ms:.0f}ms) "
+                            f"loss={rec['loss_total']:.4f} "
                             f"code={rec['loss_code']:.4f} val={rec['loss_val']:.4f} "
                             f"dt={rec['loss_dt']:.4f} surv={rec['loss_surv']:.4f}",
                             flush=True,
                         )
+                    t_win = time.perf_counter()
+                    win_tok = 0
+                    win_steps = 0
+                    win_data_s = 0.0
 
                 for st_tok in snap_targets:
                     if st_tok not in snap_saved and tokens_seen >= st_tok:
@@ -590,6 +611,10 @@ def run_pretrain(
                                 flush=True,
                             )
                         barrier(dctx)
+                        t_win = time.perf_counter()
+                        win_tok = 0
+                        win_steps = 0
+                        win_data_s = 0.0
 
                 if (
                     step % pretrain_spec.eval_every == 0
@@ -647,6 +672,11 @@ def run_pretrain(
                                 extra_meta={"step": step, "tokens_seen": tokens_seen},
                             )
                     barrier(dctx)
+                    t_win = time.perf_counter()
+                    win_tok = 0
+                    win_steps = 0
+                    win_data_s = 0.0
+                t_wait0 = time.perf_counter()
 
             if tokens_seen == tokens_before_epoch:
                 raise DataError(

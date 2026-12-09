@@ -947,7 +947,8 @@ def ingest_omop(
                 WHERE v.code_id >= 3
                   AND e.num_val IS NOT NULL
                   AND isfinite(e.num_val)
-                  AND isfinite(CAST(e.num_val AS FLOAT))
+                  AND TRY_CAST(e.num_val AS FLOAT) IS NOT NULL
+                  AND isfinite(TRY_CAST(e.num_val AS FLOAT))
                   AND (
                       COALESCE(e.unit_str, '') = ''
                       OR COALESCE(u.unit_id, CAST(1 AS SMALLINT)) != 1
@@ -1256,7 +1257,7 @@ def ingest_omop(
                             WHEN COALESCE(e.unit_str, '') = '' THEN CAST(0 AS SMALLINT)
                             ELSE COALESCE(u.unit_id, CAST(1 AS SMALLINT))
                         END AS unit_id,
-                        CAST(e.num_val AS FLOAT) AS num_val,
+                        TRY_CAST(e.num_val AS FLOAT) AS num_val,
                         {vis_col_sql}
                     FROM _all_events e
                     INNER JOIN _subjects s
