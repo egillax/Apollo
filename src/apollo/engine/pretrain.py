@@ -560,6 +560,14 @@ def run_pretrain(
                         cum_tps = round(tokens_seen / cum_elapsed, 1)
                         ms_step = round(1000.0 * win_elapsed / max(1, win_steps), 1)
                         data_ms = round(1000.0 * win_data_s / max(1, win_steps), 1)
+                        rem_tok = max(0, pretrain_spec.target_tokens - tokens_seen)
+                        eta_s = (rem_tok / tps) if tps > 0.0 else float("inf")
+                        if not math.isfinite(eta_s) or step == 1:
+                            eta_str = "--"
+                        elif eta_s >= 3600.0:
+                            eta_str = f"{int(eta_s // 3600)}h{int((eta_s % 3600) // 60):02d}m"
+                        else:
+                            eta_str = f"{int(eta_s // 60)}m{int(eta_s % 60):02d}s"
                         rec = {
                             "type": "train",
                             "step": step,
@@ -568,6 +576,7 @@ def run_pretrain(
                             "cum_tok_per_s": cum_tps,
                             "ms_per_step": ms_step,
                             "data_wait_ms": data_ms,
+                            "eta_s": (round(eta_s, 1) if math.isfinite(eta_s) else None),
                             **{k: round(float(v), 5) for k, v in m.items()},
                             "loss_total": round(mean_loss_tot, 5),
                         }
@@ -576,7 +585,7 @@ def run_pretrain(
                         print(
                             f"[pretrain] step={step}/{est_steps} tok={tokens_seen / 1e6:.1f}M "
                             f"({tps / 1e3:.1f}k tok/s | {ms_step:.0f}ms/st | "
-                            f"data_wait={data_ms:.0f}ms) "
+                            f"data_wait={data_ms:.0f}ms | eta={eta_str}) "
                             f"loss={rec['loss_total']:.4f} "
                             f"code={rec['loss_code']:.4f} val={rec['loss_val']:.4f} "
                             f"dt={rec['loss_dt']:.4f} surv={rec['loss_surv']:.4f}",
