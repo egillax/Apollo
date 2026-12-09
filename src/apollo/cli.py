@@ -19,6 +19,11 @@ from apollo.core.specs import (
 )
 from apollo.data.builder import TimelineStoreBuilder
 from apollo.data.cohorts import TaskCohort
+from apollo.data.export_omop_parquet import (
+    ExportBackend,
+    export_omop_parquet,
+    open_omop_connection,
+)
 from apollo.data.ingest_meds import ingest_meds
 from apollo.data.ingest_omop import ingest_omop_duckdb
 from apollo.data.store import TimelineStore
@@ -125,7 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_io = sub.add_parser(
-        "ingest-omop", help="Stream an OMOP CDM DuckDB database directly to TimelineStore v2"
+        "ingest-omop",
+        help="Stream an OMOP CDM DuckDB database or Parquet directory directly to TimelineStore v2",
     )
     p_io.add_argument("--db-path", type=Path, required=True)
     p_io.add_argument("--out-dir", type=Path, required=True)
@@ -137,6 +143,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_io.add_argument("--threads", type=int, default=0)
     p_io.add_argument("--memory-limit", type=str, default=None)
     p_io.add_argument("--temp-dir", type=Path, default=None)
+
+    p_eo = sub.add_parser(
+        "export-omop-parquet",
+        help="Stream minimal OMOP CDM tables from Databricks/ADBC/DuckDB to a Parquet directory",
+    )
+    p_eo.add_argument(
+        "--backend",
+        choices=("databricks", "postgresql", "snowflake", "adbc", "duckdb"),
+        required=True,
+    )
+    p_eo.add_argument("--out-dir", type=Path, required=True)
+    p_eo.add_argument("--cdm-schema", type=str, default="main")
+    p_eo.add_argument("--vocab-schema", type=str, default=None)
+    p_eo.add_argument("--db-path", type=Path, default=None, help="DuckDB path (backend=duckdb)")
+    p_eo.add_argument("--uri", type=str, default=None, help="Connection URI (or APOLLO_DB_URI)")
+    p_eo.add_argument("--server-hostname", type=str, default=None, help="Databricks hostname")
+    p_eo.add_argument("--http-path", type=str, default=None, help="Databricks SQL warehouse path")
+    p_eo.add_argument("--adbc-driver", type=str, default=None, help="ADBC driver name/path")
+    p_eo.add_argument("--tables", type=str, default="", help="Optional comma-separated table list")
+    p_eo.add_argument("--person-buckets", type=int, default=1)
+    p_eo.add_argument("--batch-rows", type=int, default=500_000)
+    p_eo.add_argument("--rows-per-file", type=int, default=5_000_000)
+    p_eo.add_argument("--overwrite", action="store_true")
 
     p_pt = sub.add_parser("pretrain", help="Pretrain a foundation model (supports torchrun DDP)")
     p_pt.add_argument("--store-dir", type=Path, required=True)
@@ -330,6 +359,41 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.cmd == "export-omop-parquet":
+        backend = cast(ExportBackend, args.backend)
+        con = open_omop_connection(
+            backend,
+            uri=args.uri,
+            server_hostname=args.server_hostname,
+            http_path=args.http_path,
+            adbc_driver=args.adbc_driver,
+            db_path=args.db_path,
+        )
+        tbl_list = (
+            [t.strip() for t in args.tables.split(",") if t.strip()] if args.tables else None
+        )
+        dialect = "databricks" if backend == "databricks" else "standard"
+        try:
+            manifest_fp = export_omop_parquet(
+                con,
+                args.out_dir,
+                cdm_schema=args.cdm_schema,
+                vocab_schema=args.vocab_schema,
+                dialect=dialect,
+                tables=tbl_list,
+                person_buckets=int(args.person_buckets),
+                batch_rows=int(args.batch_rows),
+                rows_per_file=int(args.rows_per_file),
+                overwrite=bool(args.overwrite),
+            )
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+        print(f"Exported OMOP Parquet directory (manifest: {manifest_fp})")
+        return 0
+
     if args.cmd == "ingest-omop":
         cfg = TimelineStoreBuilder(
             quantile_grid=cast(Literal["tail_refined", "uniform21"], args.quantile_grid)
@@ -353,6 +417,41 @@ def main(argv: list[str] | None = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.cmd == "export-omop-parquet":
+        backend = cast(ExportBackend, args.backend)
+        con = open_omop_connection(
+            backend,
+            uri=args.uri,
+            server_hostname=args.server_hostname,
+            http_path=args.http_path,
+            adbc_driver=args.adbc_driver,
+            db_path=args.db_path,
+        )
+        tbl_list = (
+            [t.strip() for t in args.tables.split(",") if t.strip()] if args.tables else None
+        )
+        dialect = "databricks" if backend == "databricks" else "standard"
+        try:
+            manifest_fp = export_omop_parquet(
+                con,
+                args.out_dir,
+                cdm_schema=args.cdm_schema,
+                vocab_schema=args.vocab_schema,
+                dialect=dialect,
+                tables=tbl_list,
+                person_buckets=int(args.person_buckets),
+                batch_rows=int(args.batch_rows),
+                rows_per_file=int(args.rows_per_file),
+                overwrite=bool(args.overwrite),
+            )
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+        print(f"Exported OMOP Parquet directory (manifest: {manifest_fp})")
         return 0
 
     if args.cmd == "pretrain":

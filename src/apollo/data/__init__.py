@@ -11,6 +11,12 @@ from apollo.data.cohorts import (
     load_task_cohort_from_omop,
 )
 from apollo.data.eunomia import build_synthetic_omop
+from apollo.data.export_omop_parquet import (
+    OMOP_PARQUET_COLUMNS,
+    ExportBackend,
+    export_omop_parquet,
+    open_omop_connection,
+)
 from apollo.data.ingest_meds import ingest_meds
 from apollo.data.ingest_omop import ingest_omop, ingest_omop_duckdb
 from apollo.data.store import (
@@ -21,6 +27,8 @@ from apollo.data.store import (
 )
 
 __all__ = [
+    "OMOP_PARQUET_COLUMNS",
+    "ExportBackend",
     "SplitCohort",
     "SurvivalTargetSpec",
     "TaskCohort",
@@ -29,11 +37,13 @@ __all__ = [
     "VocabAligner",
     "build_survival_target_spec",
     "build_synthetic_omop",
+    "export_omop_parquet",
     "ingest_meds",
     "ingest_omop",
     "ingest_omop_duckdb",
     "load_task_cohort_from_circepy",
     "load_task_cohort_from_meds",
     "load_task_cohort_from_omop",
+    "open_omop_connection",
     "write_timeline_store",
 ]

@@ -41,6 +41,9 @@ Issues = "https://github.com/OHDSI/Apollo/issues"
 fla = ["flash-linear-attention>=0.2"]
 flash = ["flash-attn>=2.6"]
 cohorts = ["ohdsi-circepy>=0.3.0"]
+databricks = ["databricks-sql-connector>=3.0"]
+postgresql = ["adbc-driver-postgresql>=1.0", "adbc-driver-manager>=1.0"]
+adbc = ["adbc-driver-manager>=1.0"]
 # Optional OHDSI/prognos peer bridge (install OHDSI/prognos separately until published to PyPI)
 
 [dependency-groups]
@@ -84,6 +87,7 @@ include = ["src/apollo"]
 include = [
     "src/apollo/modeling/backbones/hybrid_gdn2.py",
     "src/apollo/bridge/prognos.py",
+    "src/apollo/data/export_omop_parquet.py",
 ]
 
 [tool.ty.overrides.rules]
