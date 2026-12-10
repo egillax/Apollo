@@ -338,10 +338,12 @@ class AdaptSpec:
     probe_epochs: int = 5
     probe_max_steps: int = 5000
     probe_patience: int | None = None
+    probe_evals_per_epoch: int = 2
     lr_probe: float = 1e-3
     ft_epochs: int = 2
     ft_max_epochs: int = 3
     ft_max_steps: int = 8000
+    target_steps_per_epoch: int = 600
     min_steps: int = 400
     patience: int = 3
     lr_backbone: float = 1e-5
@@ -420,6 +422,8 @@ class AdaptSpec:
             )
         if self.min_batch_patients < 0 or self.evals_per_epoch < 0:
             raise SpecError("min_batch_patients and evals_per_epoch must be >= 0")
+        if self.probe_evals_per_epoch < 0 or self.target_steps_per_epoch < 0:
+            raise SpecError("probe_evals_per_epoch and target_steps_per_epoch must be >= 0")
         if self.probe_epochs < 0 or self.ft_epochs < 0 or self.ft_max_epochs < 0:
             raise SpecError("probe_epochs / ft_epochs / ft_max_epochs must be >= 0")
         if self.zeroshot_n_rollouts <= 0 or self.zeroshot_max_new_tokens <= 0:

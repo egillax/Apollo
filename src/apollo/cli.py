@@ -217,6 +217,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--warmstart-pool-lr-mult", type=float, default=0.1)
     p_ad.add_argument("--warmstart-head-warmup-frac", type=float, default=0.15)
     p_ad.add_argument("--probe-patience", type=int, default=None)
+    p_ad.add_argument("--probe-evals-per-epoch", type=int, default=2)
+    p_ad.add_argument("--probe-max-steps", type=int, default=5000)
+    p_ad.add_argument("--ft-max-steps", type=int, default=8000)
+    p_ad.add_argument("--target-steps-per-epoch", type=int, default=600)
     p_ad.add_argument("--lr-probe", type=float, default=1e-3)
     p_ad.add_argument("--lr-backbone", type=float, default=1e-5)
     p_ad.add_argument("--lr-head", type=float, default=1e-5)
@@ -569,6 +573,10 @@ def main(argv: list[str] | None = None) -> int:
             warmstart_pool_lr_mult=float(args.warmstart_pool_lr_mult),
             warmstart_head_warmup_frac=float(args.warmstart_head_warmup_frac),
             probe_patience=(None if args.probe_patience is None else int(args.probe_patience)),
+            probe_evals_per_epoch=int(args.probe_evals_per_epoch),
+            probe_max_steps=int(args.probe_max_steps),
+            ft_max_steps=int(args.ft_max_steps),
+            target_steps_per_epoch=int(args.target_steps_per_epoch),
             lr_probe=float(args.lr_probe),
             lr_backbone=float(args.lr_backbone),
             lr_head=float(args.lr_head),
@@ -674,6 +682,10 @@ def main(argv: list[str] | None = None) -> int:
             warmstart_pool_lr_mult=float(args.warmstart_pool_lr_mult),
             warmstart_head_warmup_frac=float(args.warmstart_head_warmup_frac),
             probe_patience=(None if args.probe_patience is None else int(args.probe_patience)),
+            probe_evals_per_epoch=int(args.probe_evals_per_epoch),
+            probe_max_steps=int(args.probe_max_steps),
+            ft_max_steps=int(args.ft_max_steps),
+            target_steps_per_epoch=int(args.target_steps_per_epoch),
             lr_probe=float(args.lr_probe),
             lr_backbone=float(args.lr_backbone),
             lr_head=float(args.lr_head),

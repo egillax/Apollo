@@ -20,11 +20,10 @@ from torch.utils.data import DataLoader
 
 from apollo._kernels.binning import EthosTokenLayout
 from apollo._kernels.ipcw import (
-    apply_baseline_hazard_recalibration,
     bce_logloss,
     binary_metrics,
     compute_exposures,
-    fit_baseline_hazard_recalibration,
+    fit_hazard_temperature_and_baseline,
     hazards_to_cif,
     ipcw_metrics,
     make_interval_edges,
@@ -213,6 +212,23 @@ def _count_opt_steps_per_epoch(batches: list[list[int]], min_batch_patients: int
     if acc > 0:
         n_steps += 1
     return max(1, n_steps)
+
+
+def _resolve_effective_batch_patients(
+    batches: list[list[int]],
+    min_batch_patients: int,
+    target_steps_per_epoch: int,
+) -> int:
+    """Auto-scale accumulated patients/step so optimizer steps/epoch stay bounded."""
+    eff_bp = max(0, int(min_batch_patients))
+    if target_steps_per_epoch <= 0 or not batches:
+        return eff_bp
+    cur_steps = _count_opt_steps_per_epoch(batches, eff_bp)
+    if cur_steps <= target_steps_per_epoch:
+        return eff_bp
+    n_patients = sum(len(mb) for mb in batches)
+    auto_bp = max(1, math.ceil(n_patients / float(target_steps_per_epoch)))
+    return max(eff_bp, auto_bp)
 
 
 def _split_decay_groups(
@@ -1289,18 +1305,21 @@ def run_adapt(
         nll_raw, c1_raw, _ = pe_competing_risk_nll_numpy(preds_tu, *surv_tu_np)
         has_c1_tu = bool(np.any(surv_tu_np[2] == 1))
         if spec.calibrated_early_stop:
-            d1, d2 = fit_baseline_hazard_recalibration(preds_tu, *surv_tu_np)
-            lh_cal = apply_baseline_hazard_recalibration(preds_tu, d1, d2)
+            alpha_c1, _d1, _d2, lh_cal = fit_hazard_temperature_and_baseline(
+                preds_tu, *surv_tu_np
+            )
             nll_cal, c1_cal, _ = pe_competing_risk_nll_numpy(lh_cal, *surv_tu_np)
             # Select on Cause-1 PE-NLL whenever Cause-1 events exist so frequent competing
             # mortality cannot dominate early stopping on rare clinical endpoints.
             sel = c1_cal if has_c1_tu else nll_cal
             c1_rep = c1_cal
             lh_for_cif = lh_cal
+            tu_alpha = alpha_c1
         else:
             sel = c1_raw if has_c1_tu else nll_raw
             c1_rep = c1_raw
             lh_for_cif = preds_tu
+            tu_alpha = 1.0
         h_ref = float(spec.horizons_days[-1]) if spec.horizons_days else float(surv_edges[-1])
         tu_cif = hazards_to_cif(lh_for_cif, surv_edges, horizon=h_ref, cause=1)
         tu_ipcw = ipcw_metrics(
@@ -1310,6 +1329,7 @@ def run_adapt(
             "tuning_nll": round(float(sel), 6) if math.isfinite(sel) else None,
             "tuning_nll_raw": round(float(nll_raw), 6) if math.isfinite(nll_raw) else None,
             "tuning_c1_nll": round(float(c1_rep), 6) if math.isfinite(c1_rep) else None,
+            "tuning_temp": round(float(tu_alpha), 4) if math.isfinite(tu_alpha) else None,
             "tuning_auroc": (
                 round(float(tu_ipcw["auroc"]), 5) if math.isfinite(tu_ipcw["auroc"]) else None
             ),
@@ -1320,7 +1340,7 @@ def run_adapt(
                 round(float(tu_ipcw["ipcw_oe"]), 4) if math.isfinite(tu_ipcw["ipcw_oe"]) else None
             ),
         }
-        return sel, 1.0, preds_tu, tu_log
+        return sel, tu_alpha, preds_tu, tu_log
 
     results: dict[str, Any] = {}
     probe_key = "linear_probe" if spec.mode == "linear_probe" else "ep_probe"
@@ -1477,7 +1497,10 @@ def run_adapt(
         if len(ap_sampler) == 0:
             raise DataError("Training cohort produced 0 packed batches for probing")
         ap_collate = functools.partial(collate_packed, fixed_total_len=ap_pack, strict_no_drop=True)
-        ap_steps_ep = max(1, len(ap_sampler))
+        ap_min_bp = _resolve_effective_batch_patients(
+            ap_sampler._batches, spec.min_batch_patients, spec.target_steps_per_epoch
+        )
+        ap_steps_ep = _count_opt_steps_per_epoch(ap_sampler._batches, ap_min_bp)
         ap_epochs = min(8, max(spec.probe_epochs, math.ceil(250 / ap_steps_ep)))
         ap_tot = ap_steps_ep * ap_epochs
         if spec.probe_max_steps > 0 and ap_tot > spec.probe_max_steps:
@@ -1515,8 +1538,8 @@ def run_adapt(
         print(
             f"[{probe_key.upper()}_START {cohort.name}] "
             f"head_params={sum(p.numel() for p in head_params)} "
-            f"epochs={ap_epochs} total_steps={ap_tot} eval_every={ap_eval_every} "
-            f"patience={ap_patience}",
+            f"epochs={ap_epochs} total_steps={ap_tot} min_bp={ap_min_bp} "
+            f"eval_every={ap_eval_every} patience={ap_patience}",
             flush=True,
         )
         ap_tr_loss_t = torch.zeros((), device=dev, dtype=torch.float64)
@@ -1758,15 +1781,53 @@ def run_adapt(
                     p.requires_grad = False
             for ep in range(1, ap_epochs + 1):
                 ap_sampler.set_epoch(1000 + ep)
-                cur_ep_steps = max(1, len(tr_loader))
+                ap_opt_total = _count_opt_steps_per_epoch(ap_sampler._batches, ap_min_bp)
+                if ap_eval_every == 0:
+                    if spec.probe_evals_per_epoch > 1 and ap_opt_total >= 200:
+                        k_ev_p = int(spec.probe_evals_per_epoch)
+                        ap_eval_pts = {
+                            max(1, round(k * ap_opt_total / k_ev_p))
+                            for k in range(1, k_ev_p + 1)
+                        }
+                    else:
+                        ap_eval_pts = {ap_opt_total}
+                else:
+                    ap_eval_pts = set()
+                cur_micro = max(1, len(tr_loader))
                 clf.model.eval()
                 for mod in head_mods:
                     mod.train()
+                opt_a.zero_grad(set_to_none=True)
+                ap_acc_patients = 0
+                ap_opt_step = 0
                 for b_idx, batch in enumerate(tr_loader, start=1):
                     if pool_frozen and ap_step >= pool_freeze_steps:
                         for p in warm_pool_params:
                             p.requires_grad = True
                         pool_frozen = False
+                    bg = batch.to(dev)
+                    n_b = int(bg.row_indices.numel())
+                    logits_p = clf.forward_logits(bg, frozen_backbone=True)
+                    if ap_min_bp > 0:
+                        loss_sum_p = train_loss(logits_p, bg.row_indices, reduction="sum")
+                        ap_tr_loss_t = ap_tr_loss_t + loss_sum_p.detach().double()
+                        ap_tr_n += n_b
+                        (loss_sum_p / float(ap_min_bp)).backward()
+                        ap_acc_patients += n_b
+                        if ap_acc_patients < ap_min_bp and b_idx < cur_micro:
+                            continue
+                        p_scale = float(ap_min_bp) / float(max(1, ap_acc_patients))
+                        if abs(p_scale - 1.0) > 1e-6:
+                            for p in head_params:
+                                if p.grad is not None:
+                                    p.grad.mul_(p_scale)
+                        ap_acc_patients = 0
+                    else:
+                        loss = train_loss(logits_p, bg.row_indices, reduction="mean")
+                        ap_tr_loss_t = ap_tr_loss_t + loss.detach().double() * float(n_b)
+                        ap_tr_n += n_b
+                        loss.backward()
+
                     mult = (
                         (ap_step + 1) / ap_warm
                         if ap_step < ap_warm
@@ -1809,21 +1870,16 @@ def run_adapt(
                         pg["lr"] = pg["base_lr"] * (
                             p_mult if pg.get("is_warmstart_pool", False) else mult
                         )
-                    bg = batch.to(dev)
-                    n_b = int(bg.row_indices.numel())
-                    opt_a.zero_grad(set_to_none=True)
-                    loss = train_loss(clf.forward_logits(bg, frozen_backbone=True), bg.row_indices)
-                    ap_tr_loss_t = ap_tr_loss_t + loss.detach().double() * float(n_b)
-                    ap_tr_n += n_b
-                    loss.backward()
                     gn = torch.nn.utils.clip_grad_norm_(head_params, 1.0)
                     if not bool(torch.isfinite(gn).item()):
                         opt_a.zero_grad(set_to_none=True)
                         raise TrainingError(f"Non-finite probe grad_norm at step={ap_step + 1}")
                     opt_a.step()
+                    opt_a.zero_grad(set_to_none=True)
                     ap_step += 1
+                    ap_opt_step += 1
 
-                    is_last_batch_of_run = ep == ap_epochs and b_idx == cur_ep_steps
+                    is_last_batch_of_run = ep == ap_epochs and ap_opt_step == ap_opt_total
                     do_eval = (
                         ap_eval_every > 0
                         and (
@@ -1833,10 +1889,14 @@ def run_adapt(
                         )
                     ) or (
                         ap_eval_every == 0
-                        and (b_idx == cur_ep_steps or ap_step >= ap_tot or is_last_batch_of_run)
+                        and (
+                            ap_opt_step in ap_eval_pts
+                            or ap_step >= ap_tot
+                            or is_last_batch_of_run
+                        )
                     )
                     if do_eval:
-                        ep_frac = round((ep - 1) + b_idx / cur_ep_steps, 2)
+                        ep_frac = round((ep - 1) + ap_opt_step / max(1, ap_opt_total), 2)
                         tr_nll = (
                             float(ap_tr_loss_t.item()) / ap_tr_n if ap_tr_n > 0 else float("nan")
                         )
@@ -2029,7 +2089,9 @@ def run_adapt(
         if len(tr_sampler) == 0:
             raise DataError("Training cohort produced 0 packed batches for fine-tuning")
         ft_collate = functools.partial(collate_packed, fixed_total_len=ft_pack, strict_no_drop=True)
-        min_bp = int(spec.min_batch_patients)
+        min_bp = _resolve_effective_batch_patients(
+            tr_sampler._batches, spec.min_batch_patients, spec.target_steps_per_epoch
+        )
         steps_ep = _count_opt_steps_per_epoch(tr_sampler._batches, min_bp)
         n_epochs = min(
             spec.ft_max_epochs, max(spec.ft_epochs, math.ceil(spec.min_steps / steps_ep))
@@ -2069,8 +2131,9 @@ def run_adapt(
         _reset_progress_jsonl(ft_progress_path)
         print(
             f"[FT_START {cohort.name}] warm_tu_nll={_fmt_metric(warm_tu_nll, 4)} "
-            f"epochs={n_epochs} total_steps={total_steps} eval_every={ft_eval_every} "
-            f"min_es_step={min_early_stop_step} patience={spec.patience}",
+            f"epochs={n_epochs} total_steps={total_steps} min_bp={min_bp} "
+            f"eval_every={ft_eval_every} min_es_step={min_early_stop_step} "
+            f"patience={spec.patience}",
             flush=True,
         )
         ft_tr_loss_sum = 0.0
@@ -2228,7 +2291,8 @@ def run_adapt(
                             k: v.detach().cpu().clone() for k, v in clf.state_dict().items()
                         }
                     else:
-                        no_imp += 1
+                        if gstep >= warmup:
+                            no_imp += 1
                     ft_row: dict[str, Any] = {
                         "stage": "ft",
                         "cohort": cohort.name,

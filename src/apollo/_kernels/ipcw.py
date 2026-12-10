@@ -283,6 +283,73 @@ def apply_baseline_hazard_recalibration(
     return out
 
 
+def fit_hazard_temperature_and_baseline(
+    log_hazards: NDArray[np.float64],
+    exposure: NDArray[np.float64],
+    event_bin: NDArray[np.int64],
+    event_cause: NDArray[np.int8],
+    *,
+    alpha_bounds: tuple[float, float] = (0.25, 4.0),
+    max_abs_delta: float = 3.0,
+) -> tuple[float, float, float, NDArray[np.float64]]:
+    """Fit 1D convex Cause-1 log-hazard slope ``alpha_c1`` + exact MLE baseline shifts.
+
+    Competing-risk counterpart to binary temperature scaling: centers Cause-1 log-hazards around
+    their per-bin mean ``mu1``, optimizes scalar inverse-temperature ``alpha_c1 in alpha_bounds``
+    with exact closed-form ``delta_c1(alpha_c1)`` minimizing Cause-1 PE-NLL, and applies exact
+    closed-form ``delta_c2`` to Cause-2. Returns ``(alpha_c1, delta_c1, delta_c2, lh_cal)``.
+    """
+    from scipy.optimize import minimize_scalar
+
+    lh = np.clip(np.asarray(log_hazards, dtype=np.float64), LOG_HAZ_MIN, LOG_HAZ_MAX)
+    exp_arr = np.asarray(exposure, dtype=np.float64)
+    eb = np.asarray(event_bin, dtype=np.int64)
+    ec = np.asarray(event_cause, dtype=np.int8)
+    d1_0, d2 = fit_baseline_hazard_recalibration(lh, exp_arr, eb, ec, max_abs_delta=max_abs_delta)
+    if lh.shape[0] == 0 or not np.all(np.isfinite(lh)):
+        return 1.0, d1_0, d2, apply_baseline_hazard_recalibration(lh, d1_0, d2)
+
+    m1 = (ec == 1) & (eb >= 0)
+    obs1 = float(np.sum(m1))
+    if obs1 <= 0.0:
+        return 1.0, d1_0, d2, apply_baseline_hazard_recalibration(lh, d1_0, d2)
+
+    lh1 = lh[:, 0, :]
+    mu1 = np.mean(lh1, axis=0, keepdims=True)
+    dev1 = lh1 - mu1
+    if float(np.max(np.abs(dev1))) < 1e-8:
+        return 1.0, d1_0, d2, apply_baseline_hazard_recalibration(lh, d1_0, d2)
+
+    row_m1 = np.flatnonzero(m1)
+    eb_m1 = eb[row_m1]
+    lim = float(max_abs_delta)
+
+    def _delta_for_alpha(alpha: float) -> tuple[float, NDArray[np.float64]]:
+        base = np.clip(mu1 + float(alpha) * dev1, LOG_HAZ_MIN, LOG_HAZ_MAX)
+        pred = float(np.sum(exp_arr * np.exp(base)))
+        if pred <= 1e-12 or not np.isfinite(pred):
+            d1 = 0.0
+        else:
+            d1 = float(np.clip(math.log(obs1 / pred), -lim, lim))
+        return d1, np.clip(base + d1, LOG_HAZ_MIN, LOG_HAZ_MAX)
+
+    def _c1_nll(alpha: float) -> float:
+        _, h1 = _delta_for_alpha(alpha)
+        nll = float(np.sum(exp_arr * np.exp(h1)) - np.sum(h1[row_m1, eb_m1]))
+        return nll / float(lh.shape[0])
+
+    lo, hi = float(alpha_bounds[0]), float(alpha_bounds[1])
+    res = minimize_scalar(_c1_nll, bounds=(lo, hi), method="bounded", options={"xatol": 1e-3})
+    alpha_opt = float(res.x) if (res.success and math.isfinite(float(res.x))) else 1.0
+    if _c1_nll(1.0) <= _c1_nll(alpha_opt) + 1e-12:
+        alpha_opt = 1.0
+    d1_opt, h1_opt = _delta_for_alpha(alpha_opt)
+    lh_cal = lh.copy()
+    lh_cal[:, 0, :] = h1_opt
+    lh_cal[:, 1, :] = np.clip(lh[:, 1, :] + float(d2), LOG_HAZ_MIN, LOG_HAZ_MAX)
+    return alpha_opt, d1_opt, float(d2), lh_cal
+
+
 class CensoringKM:
     """Kaplan-Meier estimator of censoring survival ``G(t) = P(C > t)``.
 

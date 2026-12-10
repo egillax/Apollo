@@ -8,8 +8,17 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from apollo._kernels.ipcw import hazards_to_cause_specific_risk, hazards_to_cif
+from apollo._kernels.ipcw import (
+    apply_baseline_hazard_recalibration,
+    compute_exposures,
+    fit_baseline_hazard_recalibration,
+    fit_hazard_temperature_and_baseline,
+    hazards_to_cause_specific_risk,
+    hazards_to_cif,
+    pe_competing_risk_nll_numpy,
+)
 from apollo.data.cohorts import SplitCohort
+from apollo.engine.adapt import _count_opt_steps_per_epoch, _resolve_effective_batch_patients
 from apollo.engine.evaluate import evaluate_and_save_competing_risk
 
 
@@ -88,3 +97,52 @@ def test_evaluate_competing_risk_reports_cause_specific_and_binary(tmp_path: Pat
     assert 0.5 < float(summ["held_out"]["auroc"]) <= 1.0 + 1e-12
     assert 0.5 < float(summ["held_out_cause_specific"]["auroc"]) <= 1.0 + 1e-12
     assert 0.5 < float(summ["held_out_binary"]["auroc"]) <= 1.0 + 1e-12
+
+
+def test_hazard_temperature_recal_invariance_and_overconfidence_fix() -> None:
+    co = _make_cohort(400, seed=9)
+    edges = np.array([0.0, 90.0, 180.0, 365.0], dtype=np.float64)
+    exp_a, eb_a, ec_a = compute_exposures(co.event_time_days, co.event_type, edges)
+    rng = np.random.default_rng(13)
+    signal = np.where(
+        co.event_type == 1, rng.normal(0.8, 0.5, len(co)), rng.normal(0.0, 0.5, len(co))
+    )
+    lh = np.zeros((len(co), 2, 3), dtype=np.float64)
+    lh[:, 0, :] = (-7.0 + signal)[:, None]
+    lh[:, 1, :] = -7.0
+
+    # Create severely overconfident + intercept-shifted predictions (2.5x slope + 1.2 intercept)
+    mu1 = np.mean(lh[:, 0, :], axis=0, keepdims=True)
+    lh_over = lh.copy()
+    lh_over[:, 0, :] = mu1 + 2.5 * (lh[:, 0, :] - mu1) + 1.2
+
+    d1_base, d2_base = fit_baseline_hazard_recalibration(lh_over, exp_a, eb_a, ec_a)
+    lh_base = apply_baseline_hazard_recalibration(lh_over, d1_base, d2_base)
+    _, c1_base_only, _ = pe_competing_risk_nll_numpy(lh_base, exp_a, eb_a, ec_a)
+
+    alpha_orig, _, _, lh_cal_orig = fit_hazard_temperature_and_baseline(lh, exp_a, eb_a, ec_a)
+    alpha_over, _, _, lh_cal_over = fit_hazard_temperature_and_baseline(lh_over, exp_a, eb_a, ec_a)
+    _, c1_cal_orig, _ = pe_competing_risk_nll_numpy(lh_cal_orig, exp_a, eb_a, ec_a)
+    _, c1_cal_over, _ = pe_competing_risk_nll_numpy(lh_cal_over, exp_a, eb_a, ec_a)
+
+    # Temperature + baseline recalibration beats intercept-only recalibration when overconfident
+    assert c1_cal_over < c1_base_only - 1e-3
+    # And recovers essentially the same calibrated Cause-1 NLL regardless of 2.5x slope + shift
+    assert abs(c1_cal_over - c1_cal_orig) < 2e-3
+    assert alpha_over < alpha_orig
+
+
+def test_resolve_effective_batch_patients_scales_huge_cohorts() -> None:
+    # Small cohort (200 batches of 100 patients) stays untouched under target=600
+    small_batches = [[0] * 100 for _ in range(200)]
+    assert _resolve_effective_batch_patients(small_batches, 128, 600) == 128
+
+    # Giant cohort (6000 batches of 250 patients = 1.5M patients) auto-scales to ~600 steps/epoch
+    huge_batches = [[0] * 250 for _ in range(6000)]
+    eff_bp = _resolve_effective_batch_patients(huge_batches, 128, 600)
+    assert eff_bp >= 2500
+    steps = _count_opt_steps_per_epoch(huge_batches, eff_bp)
+    assert 500 <= steps <= 650
+
+    # target_steps_per_epoch=0 disables auto-scaling cleanly
+    assert _resolve_effective_batch_patients(huge_batches, 128, 0) == 128
