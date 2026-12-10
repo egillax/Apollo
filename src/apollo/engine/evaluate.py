@@ -20,6 +20,7 @@ from apollo._kernels.ipcw import (
     fit_baseline_hazard_recalibration,
     fit_cif_hazard_recalibration,
     fit_platt,
+    hazards_to_cause_specific_risk,
     hazards_to_cif,
     ipcw_metrics,
     paired_patient_bootstrap,
@@ -218,6 +219,17 @@ def evaluate_and_save_competing_risk(
 
     m_primary = m_recal if apply_recalibration else m_raw
 
+    cs_risk_ho = hazards_to_cause_specific_risk(lh_ho_save, edges, horizon=tar, cause=1)
+    ev_cs = np.where(ho_cohort.event_type == 2, 0, ho_cohort.event_type).astype(np.int8)
+    m_cs = ipcw_metrics(cs_risk_ho, ho_cohort.event_time_days, ev_cs, horizon=tar)
+    y_bin_ho = (
+        (ho_cohort.event_type == 1)
+        & np.isfinite(ho_cohort.event_time_days)
+        & (ho_cohort.event_time_days > 0.0)
+        & (ho_cohort.event_time_days <= tar)
+    ).astype(np.int8)
+    m_bin = binary_metrics(y_bin_ho, cif_ho)
+
     eval_h = horizons if horizons else (tar,)
     by_h: dict[str, Any] = {}
     for h_d in eval_h:
@@ -242,6 +254,8 @@ def evaluate_and_save_competing_risk(
         "baseline_recal": {"delta_c1": float(delta_c1), "delta_c2": float(delta_c2)},
         "recalibration_applied": bool(apply_recalibration),
         "held_out": m_primary,
+        "held_out_cause_specific": m_cs,
+        "held_out_binary": m_bin,
         "held_out_raw": m_raw,
         "held_out_recalibrated": m_recal,
         "held_out_by_horizon": by_h,
@@ -278,6 +292,8 @@ def evaluate_and_save_competing_risk_probs(
 
     tar = float(tar_days)
     m_primary = ipcw_metrics(p_ho, ho_cohort.event_time_days, ho_cohort.event_type, horizon=tar)
+    ev_cs = np.where(ho_cohort.event_type == 2, 0, ho_cohort.event_type).astype(np.int8)
+    m_cs = ipcw_metrics(p_ho, ho_cohort.event_time_days, ev_cs, horizon=tar)
     tu_ok = (
         np.isfinite(tu_cohort.event_time_days)
         & (tu_cohort.event_time_days > 0.0)
@@ -288,6 +304,7 @@ def evaluate_and_save_competing_risk_probs(
         & (ho_cohort.event_time_days > 0.0)
         & (ho_cohort.event_time_days <= tar)
     )
+    m_bin = binary_metrics(((ho_cohort.event_type == 1) & ho_ok).astype(np.int8), p_ho)
     summary: dict[str, Any] = {
         "task_type": "competing_risk",
         "tar_days": tar,
@@ -298,6 +315,8 @@ def evaluate_and_save_competing_risk_probs(
         "cause1_ho": int(((ho_cohort.event_type == 1) & ho_ok).sum()),
         "cause2_ho": int(((ho_cohort.event_type == 2) & ho_ok).sum()),
         "held_out": m_primary,
+        "held_out_cause_specific": m_cs,
+        "held_out_binary": m_bin,
         **(extra or {}),
     }
     if recalibrate_baseline_hazard:

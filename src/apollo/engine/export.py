@@ -31,6 +31,8 @@ _FLOAT_COUNT_KEYS = frozenset({"eff_weight_sum"})
 _OUTCOME_METRIC_KEYS = frozenset(
     {
         "held_out",
+        "held_out_cause_specific",
+        "held_out_binary",
         "held_out_platt",
         "held_out_raw",
         "held_out_recalibrated",

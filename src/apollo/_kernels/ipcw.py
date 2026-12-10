@@ -172,6 +172,40 @@ def hazards_to_cif(
     return np.clip(contrib.sum(axis=-1), 0.0, 1.0)
 
 
+def hazards_to_cause_specific_risk(
+    log_hazards: NDArray[np.float64],
+    edges: NDArray[np.float64],
+    horizon: float | None = None,
+    *,
+    cause: int = 1,
+    extrapolate: bool = False,
+) -> NDArray[np.float64]:
+    """Compute cause-specific marginal risk ``1 - exp(-H_c(horizon))`` ignoring competing causes."""
+    lh = np.asarray(log_hazards, dtype=np.float64)
+    ed = np.asarray(edges, dtype=np.float64)
+    if lh.ndim < 2 or lh.shape[-2] != 2 or lh.shape[-1] != ed.size - 1:
+        raise SpecError(
+            f"log_hazards must have shape (..., 2, {ed.size - 1}), got {tuple(lh.shape)}"
+        )
+    if cause not in (1, 2):
+        raise SpecError(f"cause must be 1 or 2, got {cause}")
+    t_hor = float(ed[-1] if horizon is None else horizon)
+    if t_hor <= 0.0:
+        return np.zeros(lh.shape[:-2], dtype=np.float64)
+    if t_hor > float(ed[-1]) and not extrapolate:
+        raise SpecError(
+            f"horizon ({t_hor}) exceeds edges[-1] ({float(ed[-1])}); "
+            "pass extrapolate=True to extend"
+        )
+    lam_c = np.exp(np.clip(lh[..., cause - 1, :], LOG_HAZ_MIN, LOG_HAZ_MAX))
+    dt = np.clip(np.minimum(t_hor, ed[1:]) - ed[:-1], 0.0, None)
+    if t_hor > float(ed[-1]) and extrapolate:
+        dt = dt.copy()
+        dt[-1] += t_hor - float(ed[-1])
+    cum_haz = np.sum(lam_c * dt, axis=-1)
+    return np.clip(-np.expm1(-cum_haz), 0.0, 1.0)
+
+
 def pe_competing_risk_nll_numpy(
     log_hazards: NDArray[np.float64],
     exposure: NDArray[np.float64],
