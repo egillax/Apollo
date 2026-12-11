@@ -390,8 +390,27 @@ def test_motor_abstract_ancestors_femr_entropy_quantile_bins_and_dedup(tmp_path:
     """Abstract ontology ancestors, FEMR conditional entropy, quantile bins, dedup & workers."""
     db_fp = build_synthetic_omop(tmp_path / "syn.duckdb", n_subjects=60, seed=29)
     # Inject a purely abstract SNOMED ancestor 999001 above T2DM (201826) & DM (201820), plus
-    # a duplicate edge to verify SELECT DISTINCT deduplication.
+    # a duplicate edge to verify deduplication, and an FDA SPL package-insert ancestor 999999
+    # to verify non-ontological SPL packaging labels are excluded from ontology.npz.
     con = duckdb.connect(str(db_fp))
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS concept (
+            concept_id BIGINT,
+            concept_name VARCHAR,
+            domain_id VARCHAR,
+            vocabulary_id VARCHAR
+        )
+        """
+    )
+    con.execute(
+        """
+        INSERT INTO concept (concept_id, concept_name, domain_id, vocabulary_id)
+        VALUES
+            (999001, 'Metabolic Disorder SNOMED', 'Condition', 'SNOMED'),
+            (999999, 'Acetaminophen Bottle of 100 SPL', 'Drug', 'SPL')
+        """
+    )
     con.execute(
         """
         INSERT INTO concept_ancestor (
@@ -403,7 +422,8 @@ def test_motor_abstract_ancestors_femr_entropy_quantile_bins_and_dedup(tmp_path:
         VALUES
             (999001, 201826, 2, 2),
             (999001, 201826, 2, 2),
-            (999001, 201820, 1, 1)
+            (999001, 201820, 1, 1),
+            (999999, 201826, 1, 1)
         """
     )
     con.close()
@@ -414,6 +434,7 @@ def test_motor_abstract_ancestors_femr_entropy_quantile_bins_and_dedup(tmp_path:
     assert tr.ontology_vocab_size > tr.vocab_size
     assert tr.ontology_abs_omop_ids is not None
     assert 999001 in tr.ontology_abs_omop_ids.tolist()
+    assert 999999 not in tr.ontology_abs_omop_ids.tolist()
 
     # Verify zero duplicate ancestor edges for T2DM
     assert tr.vocab_df is not None

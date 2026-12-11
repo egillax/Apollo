@@ -378,6 +378,24 @@ def _export_ontology_csr(
         else "CAST(1 AS SMALLINT)"
     )
     lvl_filter = "AND CAST(ca.min_levels_of_separation AS INTEGER) >= 1" if has_min_lvl else ""
+    concept_cols = _table_columns(con, schema, "concept")
+    has_vocab_col = {"concept_id", "vocabulary_id"}.issubset(concept_cols)
+    # Exclude non-ontological FDA drug-packaging/labeling vocabularies (e.g., 140k flat SPL
+    # package inserts in Athena OMOP concept_ancestor) that lack parent DAG edges and would
+    # otherwise crowd out true clinical SNOMED/ATC/RxNorm/LOINC/ICD10PCS/CPT4 ancestors.
+    excl_vocabs = "('SPL', 'NDC', 'GPI', 'GCN_SEQNO', 'MULTUM')"
+    vocab_join = (
+        f'LEFT JOIN {q_schema}."concept" c '
+        f"ON CAST(ca.ancestor_concept_id AS BIGINT) = CAST(c.concept_id AS BIGINT)"
+        if has_vocab_col
+        else ""
+    )
+    vocab_filter = (
+        "AND (c.vocabulary_id IS NULL "
+        f"OR UPPER(CAST(c.vocabulary_id AS VARCHAR)) NOT IN {excl_vocabs})"
+        if has_vocab_col
+        else ""
+    )
     omop_leaf = vocab_df.filter(
         (pl.col("omop_concept_id") > 0) & ~pl.col("canonical_key").str.contains(":VAL:")
     ).select(["omop_concept_id", "code_id", "train_patient_count"])
@@ -394,10 +412,12 @@ def _export_ontology_csr(
         FROM {q_schema}."concept_ancestor" ca
         INNER JOIN _omop_leaf d ON CAST(ca.descendant_concept_id AS BIGINT) = d.omop_concept_id
         LEFT JOIN _omop_leaf a ON CAST(ca.ancestor_concept_id AS BIGINT) = a.omop_concept_id
+        {vocab_join}
         WHERE a.code_id IS NULL
           AND CAST(ca.ancestor_concept_id AS BIGINT) > 0
           AND CAST(ca.ancestor_concept_id AS BIGINT) <> CAST(ca.descendant_concept_id AS BIGINT)
           {lvl_filter}
+          {vocab_filter}
         GROUP BY 1
         HAVING SUM(d.train_patient_count) >= {int(min_patient_count)}
         ORDER BY approx_pf DESC, anc_cid ASC

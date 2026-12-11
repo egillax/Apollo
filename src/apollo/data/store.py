@@ -11,6 +11,7 @@ from typing import Any, Literal
 import numpy as np
 import polars as pl
 from numpy.typing import NDArray
+from scipy import sparse
 
 from apollo._kernels.suffix_min import (
     compute_open_vocab_tail_targets,
@@ -455,20 +456,18 @@ class TimelineStore:
         *,
         exclude_numeric: bool = True,
         include_abstract: bool = True,
-        max_subjects: int = 200_000,
+        max_subjects: int = 500_000,
         seed: int = 42,
     ) -> tuple[NDArray[np.int64], int]:
         """Compute exact unique-patient union prevalence across leaves and ontology ancestors.
 
         Avoids additive double-counting across correlated sibling codes by taking per-subject
-        set unions ``{code} U ancestors(code)`` before counting patients. Streams subjects in
-        compact chunks and uses a deterministic uniform subsample only above ``max_subjects``.
+        set unions ``{code} U ancestors(code)`` via exact int32 sparse CSR matrix multiplication
+        ``X @ A`` before counting patients. Streams subjects in compact chunks and uses a
+        deterministic uniform subsample only above ``max_subjects``.
         """
-        v_out = (
-            self.ontology_vocab_size
-            if (include_abstract and self.has_ontology)
-            else self.vocab_size
-        )
+        base_v = self.vocab_size
+        v_out = self.ontology_vocab_size if (include_abstract and self.has_ontology) else base_v
         pf = np.zeros(v_out, dtype=np.int64)
         if self.n_subjects == 0:
             return pf, 0
@@ -486,32 +485,47 @@ class TimelineStore:
             and self.ontology_indptr is not None
             and self.ontology_ancestors is not None
         )
-        indptr = self.ontology_indptr
-        ancs = self.ontology_ancestors
+        # Build static int32 sparse CSR rollup matrix A of shape [base_v, v_out] with
+        # A[c, a] = 1 iff a in ({c} U ancestors(c)). Int32 entries cannot overflow for base_v < 2^31
+        a_csr: sparse.csr_matrix | None = None
+        if use_ont and self.ontology_indptr is not None and self.ontology_ancestors is not None:
+            indptr = self.ontology_indptr
+            ancs = self.ontology_ancestors
+            n_rows = min(base_v, int(indptr.size - 1))
+            row_deg = np.diff(indptr[: n_rows + 1]).astype(np.int64)
+            anc_rows = np.repeat(np.arange(n_rows, dtype=np.int32), row_deg)
+            anc_cols = ancs[: int(indptr[n_rows])].astype(np.int32)
+            keep_e = (anc_rows >= 3) & (anc_cols >= 3) & (anc_cols < v_out)
+            self_ids = np.arange(3, base_v, dtype=np.int32)
+            all_r = np.concatenate([self_ids, anc_rows[keep_e]])
+            all_c = np.concatenate([self_ids, anc_cols[keep_e]])
+            a_csr = sparse.coo_matrix(
+                (np.ones(all_r.size, dtype=np.int32), (all_r, all_c)),
+                shape=(base_v, v_out),
+            ).tocsr()
+            a_csr.sum_duplicates()
+            a_csr.data[:] = 1
 
-        shift = max(1, (v_out + 1).bit_length())
+        shift = max(1, (base_v + 1).bit_length())
         mask_c = (1 << shift) - 1
         chunk_s = 16_384
 
         for idx0 in range(0, n_used, chunk_s):
             idx1 = min(n_used, idx0 + chunk_s)
+            n_ch = idx1 - idx0
             if is_contiguous:
                 offs = np.asarray(self.offsets[idx0 : idx1 + 1], dtype=np.int64)
                 e0, e1 = int(offs[0]), int(offs[-1])
                 if e1 <= e0:
                     continue
                 lens = np.diff(offs)
-                s_local = np.repeat(np.arange(idx1 - idx0, dtype=np.int64), lens)
+                s_local = np.repeat(np.arange(n_ch, dtype=np.int64), lens)
                 c_ch = np.asarray(self.codes[e0:e1], dtype=np.int64)
                 if exclude_numeric:
                     q_ch = np.asarray(self.num_q[e0:e1], dtype=np.float32)
-                    keep = (
-                        (c_ch >= 3)
-                        & (c_ch < self.vocab_size)
-                        & (~(np.isfinite(q_ch) & (q_ch >= 0.0)))
-                    )
+                    keep = (c_ch >= 3) & (c_ch < base_v) & (~(np.isfinite(q_ch) & (q_ch >= 0.0)))
                 else:
-                    keep = (c_ch >= 3) & (c_ch < self.vocab_size)
+                    keep = (c_ch >= 3) & (c_ch < base_v)
                 s_local = s_local[keep]
                 c_ch = c_ch[keep]
             else:
@@ -526,13 +540,9 @@ class TimelineStore:
                     c_s = np.asarray(self.codes[e0:e1], dtype=np.int64)
                     if exclude_numeric:
                         q_s = np.asarray(self.num_q[e0:e1], dtype=np.float32)
-                        keep_s = (
-                            (c_s >= 3)
-                            & (c_s < self.vocab_size)
-                            & (~(np.isfinite(q_s) & (q_s >= 0.0)))
-                        )
+                        keep_s = (c_s >= 3) & (c_s < base_v) & (~(np.isfinite(q_s) & (q_s >= 0.0)))
                     else:
-                        keep_s = (c_s >= 3) & (c_s < self.vocab_size)
+                        keep_s = (c_s >= 3) & (c_s < base_v)
                     if np.any(keep_s):
                         c_k = np.unique(c_s[keep_s])
                         c_parts.append(c_k)
@@ -545,36 +555,18 @@ class TimelineStore:
             if c_ch.size == 0:
                 continue
             uniq_leaf = np.unique((s_local << shift) | c_ch)
-            u_s = uniq_leaf >> shift
-            u_c = uniq_leaf & mask_c
+            u_s = (uniq_leaf >> shift).astype(np.int32)
+            u_c = (uniq_leaf & mask_c).astype(np.int32)
 
-            if use_ont and indptr is not None and ancs is not None:
-                valid_c = (u_c >= 0) & (u_c < (indptr.size - 1))
-                c_safe = np.where(valid_c, u_c, 0)
-                a0 = indptr[c_safe]
-                a1 = np.where(valid_c, indptr[c_safe + 1], a0)
-                cnts = (a1 - a0).astype(np.int64)
-                tot_anc = int(cnts.sum())
-                if tot_anc > 0:
-                    nz = np.flatnonzero(cnts > 0)
-                    nz_cnts = cnts[nz]
-                    starts = np.repeat(a0[nz], nz_cnts)
-                    cum = np.cumsum(nz_cnts)
-                    group_start = np.repeat(cum - nz_cnts, nz_cnts)
-                    idx_in_anc = starts + (np.arange(tot_anc, dtype=np.int64) - group_start)
-                    anc_ids = ancs[idx_in_anc].astype(np.int64)
-                    anc_s = np.repeat(u_s[nz], nz_cnts)
-                    keep_a = (anc_ids >= 3) & (anc_ids < v_out)
-                    if np.any(keep_a):
-                        anc_keys = (anc_s[keep_a] << shift) | anc_ids[keep_a]
-                        all_keys = np.unique(np.concatenate([uniq_leaf, anc_keys]))
-                    else:
-                        all_keys = uniq_leaf
-                else:
-                    all_keys = uniq_leaf
+            if a_csr is not None:
+                x_csr = sparse.coo_matrix(
+                    (np.ones(u_s.size, dtype=np.int32), (u_s, u_c)),
+                    shape=(n_ch, base_v),
+                ).tocsr()
+                y_csr = x_csr @ a_csr
+                pf += np.bincount(y_csr.indices, minlength=v_out)
             else:
-                all_keys = uniq_leaf
-            pf += np.bincount(all_keys & mask_c, minlength=v_out)
+                pf += np.bincount(u_c, minlength=v_out)
 
         pf[:3] = 0
         return pf, n_used
