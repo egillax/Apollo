@@ -670,11 +670,10 @@ class StructuredNullKeyEP(nn.Module):
                 if int(sel_s.numel()) == 0:
                     continue
                 d_r = anc_doc[sel_s]
-                pos_r = anc_idx[sel_s]
                 doc_to_s = torch.full((b_sz,), -1, device=dev, dtype=torch.long)
                 doc_to_s[d_r] = sel_s
                 tok_s = doc_to_s[v_doc]
-                ok = (tok_s >= 0) & (v_idx <= pos_r[torch.clamp(tok_s, min=0)])
+                ok = (tok_s >= 0) & (v_idx <= anc_idx[torch.clamp(tok_s, min=0)])
                 if not bool(ok.any()):
                     continue
                 s_ok = tok_s[ok]

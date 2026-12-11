@@ -389,29 +389,42 @@ def test_prognos_structured_ep_save_and_reload(tmp_path: Path) -> None:
     with pytest.raises(SpecError):
         ApolloBinaryEstimator(checkpoint_dir=str(ckpt), readout="invalid_ep")  # type: ignore[arg-type]
 
+    import pyarrow as pa
+
     n_r = 16
     rng = np.random.default_rng(11)
-    x_mat = np.column_stack(
-        [
-            rng.integers(0, 2, size=n_r).astype(np.float64),
-            rng.normal(60.0, 10.0, size=n_r),
-            rng.normal(1.2, 0.3, size=n_r),
-        ]
-    )
-    ref = pl.DataFrame(
+    r_ids: list[int] = []
+    c_ids: list[int] = []
+    vals: list[float] = []
+    for i in range(n_r):
+        r_ids.extend([i, i, i])
+        c_ids.extend([1, 2, 3])
+        vals.extend(
+            [
+                float(rng.integers(0, 2)),
+                float(rng.normal(60.0, 10.0)),
+                float(rng.normal(1.2, 0.3)),
+            ]
+        )
+    ref = pa.table(
         {
-            "covariate_id": [1, 2, 3],
-            "covariate_name": ["condition_era: DIAG//HTN", "age", "measurement: LAB//CREATININE"],
-            "analysis_id": [101, 2, 701],
-            "concept_id": [1001, 0, 2001],
+            "covariate_id": pa.array([1, 2, 3], type=pa.int64()),
+            "covariate_name": pa.array(
+                ["condition_era: DIAG//HTN", "age", "measurement: LAB//CREATININE"],
+                type=pa.string(),
+            ),
+            "analysis_id": pa.array([101, 2, 701], type=pa.int64()),
+            "concept_id": pa.array([1001, 0, 2001], type=pa.int64()),
         }
     )
-    feats = Features(
-        matrix=x_mat,
-        row_ids=np.arange(n_r, dtype=np.int64),
-        covariate_ids=np.array([1, 2, 3], dtype=np.int64),
-        reference=ref,
+    tbl = pa.table(
+        {
+            "row_id": pa.array(r_ids, type=pa.int64()),
+            "covariate_id": pa.array(c_ids, type=pa.int64()),
+            "value": pa.array(vals, type=pa.float64()),
+        }
     )
+    feats = Features.from_arrow(tbl, ref, row_ids=np.arange(n_r, dtype=np.int64))
     td = TrainingData(
         features=feats,
         outcome=np.array([i % 2 == 0 for i in range(n_r)], dtype=np.bool_),
