@@ -500,9 +500,11 @@ def test_motor_abstract_ancestors_femr_entropy_quantile_bins_and_dedup(tmp_path:
         and rebuilt.abs_omop_concept_ids == surv_spec.abs_omop_concept_ids
     )
 
-    # 5. MotorPretrainDataset emits age_days and runs cleanly with persistent_workers=True
+    # 5. MotorPretrainDataset emits age_days, exact dedup_lens, and runs with persistent_workers
     ds = MotorPretrainDataset(tr, max_seq_len=128, surv_spec=surv_spec_q, seed=5)
     assert len(ds) > 0
+    for chk_i in range(min(8, len(ds))):
+        assert len(ds[chk_i]["code"]) == int(ds.exact_lens[chk_i])
     item0 = ds[0]
     assert "age_days" in item0 and item0["age_days"].shape == item0["code"].shape
     sampler = PackedBatchSampler(ds.exact_lens, pack_tokens=256, shuffle=True, seed=5)

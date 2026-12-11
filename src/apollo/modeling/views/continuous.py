@@ -7,10 +7,11 @@ import multiprocessing as mp
 from typing import Any
 
 import numpy as np
+import polars as pl
 from numpy.typing import NDArray
 from torch.utils.data import Dataset
 
-from apollo.core.specs import MOTOR_DEFAULT_EDGES_DAYS
+from apollo.core.specs import MOTOR_DEFAULT_EDGES_DAYS, SEC_PER_DAY
 from apollo.data.cohorts import SplitCohort
 from apollo.data.store import SurvivalTargetSpec, TimelineStore
 
@@ -42,6 +43,66 @@ def _vectorized_chunk_bounds(
     return subj, st, ed, (ed - st + 1)
 
 
+def _compute_exact_dedup_lens(
+    store: TimelineStore,
+    chunk_subj: NDArray[np.int64],
+    chunk_st: NDArray[np.int64],
+    chunk_end: NDArray[np.int64],
+    *,
+    code_remap: NDArray[np.int32] | None = None,
+) -> NDArray[np.int64]:
+    """Compute exact per-chunk token lengths after same-day ``(day, code, decile)`` deduplication.
+
+    Matches ``TimelineStore.slice_continuous_v2(..., dedup_same_day=True)`` bit-for-bit so
+    ``PackedBatchSampler`` fills packs to ~98% real tokens without wasting FLOPs on ``[PAD]``
+    and keeps the cosine LR schedule aligned with ``target_tokens``.
+    """
+    n_ch = int(chunk_subj.size)
+    if n_ch == 0:
+        return np.zeros(0, dtype=np.int64)
+    dedup_lens = np.empty(n_ch, dtype=np.int64)
+    day_sec = int(SEC_PER_DAY)
+    step_ch = 32_768
+    for i0 in range(0, n_ch, step_ch):
+        i1 = min(n_ch, i0 + step_ch)
+        s_b = chunk_subj[i0:i1]
+        st_b = store.offsets[s_b] + chunk_st[i0:i1]
+        ed_b = store.offsets[s_b] + chunk_end[i0:i1]
+        lens_b = ed_b - st_b
+        ch_ids = np.repeat(np.arange(i1 - i0, dtype=np.int32), lens_b)
+        g0, g1 = int(st_b[0]), int(ed_b[-1])
+        if int(lens_b.sum()) == (g1 - g0):
+            c_arr = np.asarray(store.codes[g0:g1], dtype=np.int32)
+            t_arr = np.asarray(store.times_sec[g0:g1], dtype=np.int64) // day_sec
+            q_arr = np.asarray(store.num_q[g0:g1], dtype=np.float32)
+            z_arr = np.asarray(store.num_z[g0:g1], dtype=np.float32)
+        else:
+            idx = np.concatenate(
+                [
+                    np.arange(a, b, dtype=np.int64)
+                    for a, b in zip(st_b.tolist(), ed_b.tolist(), strict=True)
+                ]
+            )
+            c_arr = np.asarray(store.codes[idx], dtype=np.int32)
+            t_arr = np.asarray(store.times_sec[idx], dtype=np.int64) // day_sec
+            q_arr = np.asarray(store.num_q[idx], dtype=np.float32)
+            z_arr = np.asarray(store.num_z[idx], dtype=np.float32)
+        if code_remap is not None:
+            c_arr = code_remap[np.clip(c_arr, 0, code_remap.size - 1)].astype(np.int32)
+        valid = np.isfinite(q_arr) & np.isfinite(z_arr) & (q_arr >= 0.0)
+        dec = np.where(
+            valid,
+            np.clip(np.floor(np.clip(q_arr, 0.0, 1.0) * 10.0).astype(np.int8), 0, 9),
+            np.int8(-1),
+        )
+        df = pl.DataFrame({"ch": ch_ids, "d": t_arr, "c": c_arr, "q": dec})
+        cnts = df.unique().group_by("ch").len()
+        out_b = np.zeros(i1 - i0, dtype=np.int64)
+        out_b[cnts["ch"].to_numpy()] = cnts["len"].to_numpy()
+        dedup_lens[i0:i1] = out_b + 1
+    return dedup_lens
+
+
 class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
     """Whole-timeline chunked pretraining dataset with exact lengths for zero-drop packing."""
 
@@ -57,6 +118,7 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
         rollup_ancestors: bool = False,
         dedup_same_day: bool = False,
         emit_age_days: bool = False,
+        compute_exact_dedup_lens: bool = True,
     ) -> None:
         self.store = store
         self.max_seq_len = int(max_seq_len)
@@ -76,6 +138,14 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
         self.chunk_subj, self.chunk_st, self.chunk_end, self.exact_lens = _vectorized_chunk_bounds(
             store.offsets, budget, min_events=2
         )
+        if self.dedup_same_day and compute_exact_dedup_lens and self.chunk_subj.size > 0:
+            self.exact_lens = _compute_exact_dedup_lens(
+                store,
+                self.chunk_subj,
+                self.chunk_st,
+                self.chunk_end,
+                code_remap=code_remap,
+            )
 
     @property
     def epoch(self) -> int:
@@ -199,6 +269,7 @@ def estimate_motor_time_bins(
         rollup_ancestors=rollup_ancestors,
         dedup_same_day=dedup_same_day,
         emit_age_days=True,
+        compute_exact_dedup_lens=False,
     )
     n_tot = len(ds)
     if n_tot == 0:
@@ -292,6 +363,7 @@ def estimate_null_survival_stats(
         seed=seed,
         rollup_ancestors=rollup_ancestors,
         dedup_same_day=dedup_same_day,
+        compute_exact_dedup_lens=False,
     )
     rng = np.random.default_rng(seed)
     n_tot = len(ds)
