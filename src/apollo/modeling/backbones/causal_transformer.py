@@ -43,6 +43,25 @@ def rope_cos_sin(
     return emb.cos().unsqueeze(1), emb.sin().unsqueeze(1)
 
 
+def age_rope_cos_sin(age_days: torch.Tensor, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute FEMR continuous Age-RoPE ``(cos, sin)`` over patient age in days ``[1, T]``.
+
+    Matches ``femr/models/transformer.py:fixed_pos_embedding``:
+      ``inv_freq = 1.0 / (10000 ** linspace(0, 2, head_dim // 2))`` spanning ``[1, 1e-8]`` rad/day
+      so rotary inner products encode exact elapsed calendar time ``age_j - age_i`` across a
+      100-year lifespan.
+    """
+    inv_freq = 1.0 / (
+        10000.0
+        ** torch.linspace(
+            0.0, 2.0, steps=head_dim // 2, device=age_days.device, dtype=torch.float32
+        )
+    )
+    angles = age_days.float().unsqueeze(-1) * inv_freq
+    emb = torch.cat([angles, angles], dim=-1)
+    return emb.cos().unsqueeze(1), emb.sin().unsqueeze(1)
+
+
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Apply rotary position embeddings to query or key tensor ``[B, H, T, D]``."""
     d2 = x.shape[-1] // 2
@@ -376,18 +395,22 @@ class CausalTransformerBackbone(nn.Module):
         c_t: torch.Tensor | None = None,
         dt_min: torch.Tensor | None = None,
         is_prefix_1d: torch.Tensor | None = None,
+        age_days: torch.Tensor | None = None,
         tie_key_age: torch.Tensor | None = None,
         tie_tgt_age: torch.Tensor | None = None,
         tie_has_earlier: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run packed causal Transformer forward pass."""
         b_sz, t_len, _ = x0.shape
-        rope_theta = (
-            500_000.0
-            if (self.spec.use_prefix_exempt_alibi and self.spec.rope_theta == 10_000.0)
-            else self.spec.rope_theta
-        )
-        cos, sin = rope_cos_sin(ts_pos_id, self.head_dim, rope_theta)
+        if self.spec.use_age_rope and age_days is not None:
+            cos, sin = age_rope_cos_sin(age_days, self.head_dim)
+        else:
+            rope_theta = (
+                500_000.0
+                if (self.spec.use_prefix_exempt_alibi and self.spec.rope_theta == 10_000.0)
+                else self.spec.rope_theta
+            )
+            cos, sin = rope_cos_sin(ts_pos_id, self.head_dim, rope_theta)
         compile_mask = bool(self.spec.compile_flex and x0.is_cuda)
         bm = (
             build_causal_doc_mask(

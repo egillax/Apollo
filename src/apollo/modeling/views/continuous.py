@@ -10,6 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 from torch.utils.data import Dataset
 
+from apollo.core.specs import MOTOR_DEFAULT_EDGES_DAYS
 from apollo.data.cohorts import SplitCohort
 from apollo.data.store import SurvivalTargetSpec, TimelineStore
 
@@ -54,6 +55,8 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
         seed: int = 1,
         code_remap: NDArray[np.int32] | None = None,
         rollup_ancestors: bool = False,
+        dedup_same_day: bool = False,
+        emit_age_days: bool = False,
     ) -> None:
         self.store = store
         self.max_seq_len = int(max_seq_len)
@@ -63,6 +66,8 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
         self._epoch = mp.Value("i", 0)
         self.code_remap = code_remap
         self.rollup_ancestors = bool(rollup_ancestors and store.has_ontology)
+        self.dedup_same_day = bool(dedup_same_day)
+        self.emit_age_days = bool(emit_age_days)
         self.death_sec = (
             store.get_subject_death_sec(surv_spec.death_ids) if surv_spec is not None else None
         )
@@ -106,6 +111,8 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
             death_sec_arr=self.death_sec,
             code_remap=self.code_remap,
             rollup_ancestors=self.rollup_ancestors,
+            dedup_same_day=self.dedup_same_day,
+            emit_age_days=self.emit_age_days,
         )
         item["row_index"] = int(index)
         return item
@@ -121,11 +128,15 @@ class ContinuousDownstreamDataset(Dataset[dict[str, Any]]):
         *,
         max_seq_len: int = 4096,
         code_remap: NDArray[np.int32] | None = None,
+        dedup_same_day: bool = False,
+        emit_age_days: bool = False,
     ) -> None:
         self.store = store
         self.cohort = cohort
         self.max_seq_len = int(max_seq_len)
         self.code_remap = code_remap
+        self.dedup_same_day = bool(dedup_same_day)
+        self.emit_age_days = bool(emit_age_days)
         self.exact_lens = np.minimum(self.max_seq_len, cohort.end_pos + 1).astype(np.int64)
 
     def __len__(self) -> int:
@@ -143,6 +154,8 @@ class ContinuousDownstreamDataset(Dataset[dict[str, Any]]):
             surv_spec=None,
             code_remap=self.code_remap,
             fallback_age_yrs=p_age,
+            dedup_same_day=self.dedup_same_day,
+            emit_age_days=self.emit_age_days,
         )
         item["row_index"] = int(index)
         item["pred_gap_min"] = float(self.cohort.pred_gap_min[index])
@@ -150,30 +163,32 @@ class ContinuousDownstreamDataset(Dataset[dict[str, Any]]):
         return item
 
 
-def estimate_null_survival_stats(
+def estimate_motor_time_bins(
     store: TimelineStore,
     surv_spec: SurvivalTargetSpec,
     *,
+    n_bins: int = 8,
     max_seq_len: int = 2048,
-    n_chunks: int = 12000,
+    n_chunks: int = 6000,
     seed: int = 123,
-    tempered: bool = True,
-    clip_min: float = 0.25,
-    clip_max: float = 4.0,
-    rollup_ancestors: bool = False,
-    death_weight_share: float = 0.0,
-    log_haz_min: float = -15.0,
-) -> dict[str, NDArray[np.float32] | float]:
-    """Estimate train-split constant-hazard null GLM Poisson deviances and tempered weights.
+    rollup_ancestors: bool = True,
+    dedup_same_day: bool = True,
+    max_samples: int = 200_000,
+) -> tuple[float, ...]:
+    """Fit FEMR train-split empirical equal-event-count quantile ``time_bins`` with ``+inf`` tail.
 
-    Guarantees ``L_surv == 1.0000`` at step 0 across both acute ICU and longitudinal primary care.
+    Matches ``femr/native/create_survival_dictionary.cc:239-252``: computes ``n_bins - 1`` interior
+    quantiles of uncensored time-to-event durations across training anchors so acute ICU and
+    multi-year outpatient EHRs automatically receive dense bin resolution with zero dead bins.
     """
-    m_tot = surv_spec.n_targets
-    k_bins = surv_spec.n_bins
-    edges = np.asarray(surv_spec.edges_days, dtype=np.float64)
-    h_max = float(edges[-1])
-    e0 = edges[:-1][None, None, :]
-    e1 = edges[1:][None, None, :]
+    k_bins = max(2, int(n_bins))
+    fallback = (
+        MOTOR_DEFAULT_EDGES_DAYS
+        if len(MOTOR_DEFAULT_EDGES_DAYS) == k_bins + 1
+        else tuple(float(x) for x in surv_spec.edges_days)
+    )
+    if surv_spec.n_targets == 0:
+        return fallback
 
     ds = ContinuousPretrainDataset(
         store,
@@ -182,16 +197,114 @@ def estimate_null_survival_stats(
         permute_same_ts=False,
         seed=seed,
         rollup_ancestors=rollup_ancestors,
+        dedup_same_day=dedup_same_day,
+        emit_age_days=True,
+    )
+    n_tot = len(ds)
+    if n_tot == 0:
+        return fallback
+    rng = np.random.default_rng(seed)
+    n_use = min(n_tot, int(n_chunks))
+    picks = (
+        rng.choice(n_tot, size=n_use, replace=False) if n_use < n_tot else rng.permutation(n_tot)
+    )
+
+    parts: list[NDArray[np.float64]] = []
+    n_collected = 0
+    for idx in picks.tolist():
+        it = ds[idx]
+        if "surv_c_days" not in it or it["surv_c_days"].size == 0:
+            continue
+        c_cap = it["surv_c_days"].astype(np.float64)[:, None]
+        ndt = it["surv_next_dt"].astype(np.float64)
+        ev = np.isfinite(ndt) & (ndt <= c_cap) & (ndt > 0.0)
+        if np.any(ev):
+            vals = ndt[ev]
+            if vals.size > 4096:
+                vals = rng.choice(vals, size=4096, replace=False)
+            parts.append(vals)
+            n_collected += int(vals.size)
+            if n_collected >= max_samples * 2:
+                break
+
+    if not parts:
+        return fallback
+    all_dt = np.concatenate(parts)
+    if all_dt.size > max_samples:
+        all_dt = rng.choice(all_dt, size=max_samples, replace=False)
+    if all_dt.size < 2 * k_bins:
+        return fallback
+
+    qs = np.linspace(0.0, 1.0, k_bins + 1, dtype=np.float64)[1:-1]
+    cuts = np.quantile(all_dt, qs)
+    if np.unique(cuts).size < cuts.size:
+        uniq_dt = np.unique(all_dt)
+        if uniq_dt.size >= k_bins:
+            cuts = np.quantile(uniq_dt, qs)
+    edges: list[float] = [0.0]
+    for c_val in cuts.tolist():
+        prev = edges[-1]
+        cand = float(c_val)
+        if not math.isfinite(cand) or cand <= prev:
+            cand = prev * 1.01 + 1e-3 if prev > 0.0 else 1e-3
+        edges.append(cand)
+    edges.append(float("inf"))
+    return tuple(edges)
+
+
+def estimate_null_survival_stats(
+    store: TimelineStore,
+    surv_spec: SurvivalTargetSpec,
+    *,
+    max_seq_len: int = 2048,
+    n_chunks: int = 12000,
+    max_anchors: int = 100_000,
+    seed: int = 123,
+    tempered: bool = True,
+    clip_min: float = 0.25,
+    clip_max: float = 4.0,
+    rollup_ancestors: bool = False,
+    death_weight_share: float = 0.0,
+    log_haz_min: float = -15.0,
+    dedup_same_day: bool = False,
+    half_open_bins: bool | None = None,
+) -> dict[str, NDArray[np.float32] | float]:
+    """Estimate train-split constant-hazard null GLM Poisson deviances and tempered weights.
+
+    Guarantees ``L_surv == 1.0000`` at step 0 across both acute ICU and longitudinal primary care.
+    Dead bins (``tot_expo == 0``) inherit the target's pooled MLE hazard rate rather than ``1.0``,
+    and ``pooled_null_log_haz`` exposes the exact FEMR pooled MLE ``log(sum_ev / sum_expo)``.
+    Streams bin-by-bin with sparse event-only ``log`` evaluation and an anchor budget cap so
+    large target sets (e.g., MOTOR ``M=8192, L=4096``) complete in seconds without DDP timeouts.
+    """
+    m_tot = surv_spec.n_targets
+    k_bins = surv_spec.n_bins
+    edges = np.asarray(surv_spec.edges_days, dtype=np.float64)
+    h_max = float(edges[-1])
+    use_half_open = bool(surv_spec.half_open_bins if half_open_bins is None else half_open_bins)
+    finite_last = math.isfinite(h_max)
+
+    ds = ContinuousPretrainDataset(
+        store,
+        max_seq_len=max_seq_len,
+        surv_spec=surv_spec,
+        permute_same_ts=False,
+        seed=seed,
+        rollup_ancestors=rollup_ancestors,
+        dedup_same_day=dedup_same_day,
     )
     rng = np.random.default_rng(seed)
     n_tot = len(ds)
     n_use = min(n_tot, int(n_chunks))
-    picks = rng.choice(n_tot, size=n_use, replace=False) if n_use < n_tot else np.arange(n_tot)
+    picks = (
+        rng.choice(n_tot, size=n_use, replace=False) if n_use < n_tot else rng.permutation(n_tot)
+    )
 
     tot_expo = np.zeros((m_tot, k_bins), dtype=np.float64)
     tot_ev = np.zeros((m_tot, k_bins), dtype=np.float64)
     tot_log_expo_ev = np.zeros((m_tot, k_bins), dtype=np.float64)
     n_anc_tot = 0
+    anc_cap = max(1, int(max_anchors))
 
     for idx in picks.tolist():
         it = ds[idx]
@@ -200,16 +313,47 @@ def estimate_null_survival_stats(
         c_cap = np.clip(it["surv_c_days"].astype(np.float64), 1e-4, h_max)[:, None]
         ndt = it["surv_next_dt"].astype(np.float64)
         ev_flag = np.isfinite(ndt) & (ndt <= c_cap)
-        tau = np.where(ev_flag, ndt, c_cap)[:, :, None]
-        expo = np.clip(np.minimum(tau, e1) - e0, 0.0, None)
-        in_bin = ev_flag[:, :, None] & (tau > e0) & (tau <= e1)
-        tot_expo += expo.sum(axis=0)
-        tot_ev += in_bin.sum(axis=0)
-        tot_log_expo_ev += np.where(in_bin, np.log(np.maximum(expo, 1e-7)), 0.0).sum(axis=0)
+        tau = np.where(ev_flag, ndt, c_cap)  # [S, M]
+        for k_idx in range(k_bins):
+            e0_k = float(edges[k_idx])
+            e1_k = float(edges[k_idx + 1])
+            expo_k = np.clip(np.minimum(tau, e1_k) - e0_k, 0.0, None)
+            tot_expo[:, k_idx] += expo_k.sum(axis=0)
+            if use_half_open:
+                if finite_last and k_idx == k_bins - 1:
+                    in_k = ev_flag & (tau >= e0_k) & (tau <= e1_k)
+                else:
+                    in_k = ev_flag & (tau >= e0_k) & (tau < e1_k)
+            else:
+                in_k = ev_flag & (tau > e0_k) & (tau <= e1_k)
+            if np.any(in_k):
+                tot_ev[:, k_idx] += in_k.sum(axis=0)
+                _, nz_m = np.nonzero(in_k)
+                np.add.at(tot_log_expo_ev[:, k_idx], nz_m, np.log(np.maximum(expo_k[in_k], 1e-7)))
         n_anc_tot += int(c_cap.shape[0])
+        if n_anc_tot >= anc_cap:
+            break
 
     denom_anc = float(max(1, n_anc_tot))
-    rates = np.clip((tot_ev + 1e-3) / np.maximum(tot_expo, 1e-3), np.exp(log_haz_min), np.exp(5.0))
+    min_rate = float(np.exp(log_haz_min))
+    max_rate = float(np.exp(5.0))
+    tot_ev_m = tot_ev.sum(axis=1)
+    tot_expo_m = tot_expo.sum(axis=1)
+    pooled_raw = np.where(
+        tot_expo_m > 0.0,
+        (tot_ev_m + 1e-3) / np.maximum(tot_expo_m, 1e-3),
+        min_rate,
+    )
+    pooled_rates = np.clip(pooled_raw, min_rate, max_rate)
+    pooled_null_log_haz = np.log(pooled_rates)
+
+    # Zero-exposure bins inherit target's pooled MLE rate instead of bogus 1e-3/1e-3 = 1.0
+    bin_raw = np.where(
+        tot_expo > 0.0,
+        (tot_ev + 1e-3) / np.maximum(tot_expo, 1e-3),
+        pooled_rates[:, None],
+    )
+    rates = np.clip(bin_raw, min_rate, max_rate)
     null_log_haz = np.log(rates)
     # Exact GLM Poisson Deviance summed across anchors: sum(E*lam - D - D*log(lam) - D*log(expo_ev))
     dev_sum = (tot_expo * rates - tot_ev - tot_ev * null_log_haz - tot_log_expo_ev).sum(axis=1)
@@ -237,6 +381,7 @@ def estimate_null_survival_stats(
         "null_nll": null_nll.astype(np.float32),
         "target_weights": w.astype(np.float32),
         "null_log_haz": null_log_haz.astype(np.float32),
+        "pooled_null_log_haz": pooled_null_log_haz.astype(np.float32),
         "null_denom": max(1e-6, null_denom),
     }
 

@@ -6,7 +6,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import polars as pl
@@ -195,15 +195,33 @@ class TimelineStore:
             ont = np.load(ont_fp, allow_pickle=False)
             self.ontology_indptr: NDArray[np.int64] | None = ont["indptr"].astype(np.int64)
             self.ontology_ancestors: NDArray[np.int32] | None = ont["ancestors"].astype(np.int32)
+            self.ontology_min_levels: NDArray[np.int16] | None = (
+                ont["min_levels"].astype(np.int16) if "min_levels" in ont.files else None
+            )
             self.ontology_vocab_size: int = (
                 int(ont["ont_vocab_size"].item())
                 if "ont_vocab_size" in ont.files
                 else self.vocab_size
             )
+            self.ontology_abs_omop_ids: NDArray[np.int64] | None = (
+                ont["abs_omop_concept_ids"].astype(np.int64)
+                if "abs_omop_concept_ids" in ont.files
+                else None
+            )
+            self.ontology_abs_indptr: NDArray[np.int64] | None = (
+                ont["abs_indptr"].astype(np.int64) if "abs_indptr" in ont.files else None
+            )
+            self.ontology_abs_ancestors: NDArray[np.int32] | None = (
+                ont["abs_ancestors"].astype(np.int32) if "abs_ancestors" in ont.files else None
+            )
         else:
             self.ontology_indptr = None
             self.ontology_ancestors = None
+            self.ontology_min_levels = None
             self.ontology_vocab_size = self.vocab_size
+            self.ontology_abs_omop_ids = None
+            self.ontology_abs_indptr = None
+            self.ontology_abs_ancestors = None
 
         self.n_subjects = int(self.subject_ids.size)
         self.n_events = int(self.codes.size)
@@ -432,6 +450,135 @@ class TimelineStore:
         pf[:3] = 0
         return pf
 
+    def compute_unique_patient_freq_rolled(
+        self,
+        *,
+        exclude_numeric: bool = True,
+        include_abstract: bool = True,
+        max_subjects: int = 200_000,
+        seed: int = 42,
+    ) -> tuple[NDArray[np.int64], int]:
+        """Compute exact unique-patient union prevalence across leaves and ontology ancestors.
+
+        Avoids additive double-counting across correlated sibling codes by taking per-subject
+        set unions ``{code} U ancestors(code)`` before counting patients. Streams subjects in
+        compact chunks and uses a deterministic uniform subsample only above ``max_subjects``.
+        """
+        v_out = (
+            self.ontology_vocab_size
+            if (include_abstract and self.has_ontology)
+            else self.vocab_size
+        )
+        pf = np.zeros(v_out, dtype=np.int64)
+        if self.n_subjects == 0:
+            return pf, 0
+
+        if self.n_subjects > max_subjects:
+            rng = np.random.default_rng(seed)
+            subj_ids = np.sort(rng.choice(self.n_subjects, size=int(max_subjects), replace=False))
+        else:
+            subj_ids = np.arange(self.n_subjects, dtype=np.int64)
+        n_used = int(subj_ids.size)
+        is_contiguous = n_used == self.n_subjects
+
+        use_ont = (
+            self.has_ontology
+            and self.ontology_indptr is not None
+            and self.ontology_ancestors is not None
+        )
+        indptr = self.ontology_indptr
+        ancs = self.ontology_ancestors
+
+        shift = max(1, (v_out + 1).bit_length())
+        mask_c = (1 << shift) - 1
+        chunk_s = 16_384
+
+        for idx0 in range(0, n_used, chunk_s):
+            idx1 = min(n_used, idx0 + chunk_s)
+            if is_contiguous:
+                offs = np.asarray(self.offsets[idx0 : idx1 + 1], dtype=np.int64)
+                e0, e1 = int(offs[0]), int(offs[-1])
+                if e1 <= e0:
+                    continue
+                lens = np.diff(offs)
+                s_local = np.repeat(np.arange(idx1 - idx0, dtype=np.int64), lens)
+                c_ch = np.asarray(self.codes[e0:e1], dtype=np.int64)
+                if exclude_numeric:
+                    q_ch = np.asarray(self.num_q[e0:e1], dtype=np.float32)
+                    keep = (
+                        (c_ch >= 3)
+                        & (c_ch < self.vocab_size)
+                        & (~(np.isfinite(q_ch) & (q_ch >= 0.0)))
+                    )
+                else:
+                    keep = (c_ch >= 3) & (c_ch < self.vocab_size)
+                s_local = s_local[keep]
+                c_ch = c_ch[keep]
+            else:
+                sel = subj_ids[idx0:idx1]
+                s_parts: list[NDArray[np.int64]] = []
+                c_parts: list[NDArray[np.int64]] = []
+                for loc_i, si in enumerate(sel.tolist()):
+                    e0 = int(self.offsets[si])
+                    e1 = int(self.offsets[si + 1])
+                    if e1 <= e0:
+                        continue
+                    c_s = np.asarray(self.codes[e0:e1], dtype=np.int64)
+                    if exclude_numeric:
+                        q_s = np.asarray(self.num_q[e0:e1], dtype=np.float32)
+                        keep_s = (
+                            (c_s >= 3)
+                            & (c_s < self.vocab_size)
+                            & (~(np.isfinite(q_s) & (q_s >= 0.0)))
+                        )
+                    else:
+                        keep_s = (c_s >= 3) & (c_s < self.vocab_size)
+                    if np.any(keep_s):
+                        c_k = np.unique(c_s[keep_s])
+                        c_parts.append(c_k)
+                        s_parts.append(np.full(c_k.size, loc_i, dtype=np.int64))
+                if not c_parts:
+                    continue
+                s_local = np.concatenate(s_parts)
+                c_ch = np.concatenate(c_parts)
+
+            if c_ch.size == 0:
+                continue
+            uniq_leaf = np.unique((s_local << shift) | c_ch)
+            u_s = uniq_leaf >> shift
+            u_c = uniq_leaf & mask_c
+
+            if use_ont and indptr is not None and ancs is not None:
+                valid_c = (u_c >= 0) & (u_c < (indptr.size - 1))
+                c_safe = np.where(valid_c, u_c, 0)
+                a0 = indptr[c_safe]
+                a1 = np.where(valid_c, indptr[c_safe + 1], a0)
+                cnts = (a1 - a0).astype(np.int64)
+                tot_anc = int(cnts.sum())
+                if tot_anc > 0:
+                    nz = np.flatnonzero(cnts > 0)
+                    nz_cnts = cnts[nz]
+                    starts = np.repeat(a0[nz], nz_cnts)
+                    cum = np.cumsum(nz_cnts)
+                    group_start = np.repeat(cum - nz_cnts, nz_cnts)
+                    idx_in_anc = starts + (np.arange(tot_anc, dtype=np.int64) - group_start)
+                    anc_ids = ancs[idx_in_anc].astype(np.int64)
+                    anc_s = np.repeat(u_s[nz], nz_cnts)
+                    keep_a = (anc_ids >= 3) & (anc_ids < v_out)
+                    if np.any(keep_a):
+                        anc_keys = (anc_s[keep_a] << shift) | anc_ids[keep_a]
+                        all_keys = np.unique(np.concatenate([uniq_leaf, anc_keys]))
+                    else:
+                        all_keys = uniq_leaf
+                else:
+                    all_keys = uniq_leaf
+            else:
+                all_keys = uniq_leaf
+            pf += np.bincount(all_keys & mask_c, minlength=v_out)
+
+        pf[:3] = 0
+        return pf, n_used
+
     def patient_prefix_features(
         self,
         subj_idx: int,
@@ -475,6 +622,8 @@ class TimelineStore:
         code_remap: NDArray[np.int32] | None = None,
         fallback_age_yrs: float | None = None,
         rollup_ancestors: bool = False,
+        dedup_same_day: bool = False,
+        emit_age_days: bool = False,
     ) -> dict[str, Any]:
         """Extract canonical minute-scale Unified Architecture v2 sequence with ``[PATIENT]``."""
         off0 = int(self.offsets[subj_idx])
@@ -497,6 +646,35 @@ class TimelineStore:
         has_v = valid_num.astype(np.float32)
         q_clean = np.where(valid_num, np.clip(q, 0.0, 1.0), 0.0).astype(np.float32)
         z_clean = np.where(valid_num, np.clip(z, -20.0, 20.0), 0.0).astype(np.float32)
+
+        if dedup_same_day and t.size > 1:
+            # FEMR-style same-calendar-day deduplication on (day, code, numeric_decile_or_neg1)
+            # keeping the first occurrence of each distinct state while preserving transitions.
+            days = t // int(SEC_PER_DAY)
+            dec = np.where(
+                valid_num,
+                np.clip(np.floor(q_clean * 10.0).astype(np.int64), 0, 9),
+                -1,
+            )
+            seen_day: set[tuple[int, int]] = set()
+            cur_day = int(days[0])
+            keep_d = np.ones(t.size, dtype=bool)
+            for idx_d in range(t.size):
+                d_val = int(days[idx_d])
+                if d_val != cur_day:
+                    seen_day.clear()
+                    cur_day = d_val
+                key_d = (int(c[idx_d]), int(dec[idx_d]))
+                if key_d in seen_day:
+                    keep_d[idx_d] = False
+                else:
+                    seen_day.add(key_d)
+            if not bool(np.all(keep_d)):
+                c = c[keep_d]
+                t = t[keep_d]
+                q_clean = q_clean[keep_d]
+                z_clean = z_clean[keep_d]
+                has_v = has_v[keep_d]
 
         if permute_same_ts and rng is not None and t.size > 1:
             cuts = np.flatnonzero(t[1:] != t[:-1]) + 1
@@ -592,6 +770,17 @@ class TimelineStore:
             "pred_gap_min": 0.0,
             "pred_age_yrs": float(age_out[-1]),
         }
+        if emit_age_days:
+            age_d_out = np.empty(n_clin + 1, dtype=np.float32)
+            if n_clin > 0:
+                age_d_clin = np.clip(
+                    (t_f64 - float(b_sec)) / SEC_PER_DAY, 0.0, 120.0 * 365.25
+                ).astype(np.float32)
+                age_d_out[0] = age_d_clin[0]
+                age_d_out[1:] = age_d_clin
+            else:
+                age_d_out[0] = np.float32(t0_age * 365.25)
+            out["age_days"] = age_d_out
 
         if surv_spec is not None and n_clin > 0:
             d_sec = int(death_sec_arr[subj_idx]) if death_sec_arr is not None else INF_SEC
@@ -707,10 +896,167 @@ class VocabAligner:
             total_site_concepts=max(0, site_vocab.height - 3),
         )
 
+    def recover_with_ontology(
+        self,
+        site_store: TimelineStore,
+        *,
+        ckpt_vocab: pl.DataFrame | None = None,
+    ) -> VocabAligner:
+        """Recover unmapped site codes via closest known checkpoint ontology ancestor.
+
+        Matches FEMR's ``get_all_parents_recovery``: when an external site concept maps to
+        ``UNK_ID`` and ``site_store`` has ``ontology.npz``, resolves it to the most specific
+        (minimum ``min_level``) ancestor that exists in the checkpoint vocabulary.
+        """
+        if (
+            not site_store.has_ontology
+            or site_store.ontology_indptr is None
+            or site_store.ontology_ancestors is None
+        ):
+            return self
+        orig_lut = self.site_to_ckpt
+        lut = orig_lut.copy()
+        indptr = site_store.ontology_indptr
+        ancs = site_store.ontology_ancestors
+        lvls = site_store.ontology_min_levels
+        base_n = site_store.vocab_size
+
+        # Optional lookup from abstract site ontology IDs (via abs_omop_concept_ids) -> ckpt code_id
+        abs_to_ckpt: dict[int, int] = {}
+        if (
+            ckpt_vocab is not None
+            and site_store.ontology_abs_omop_ids is not None
+            and "omop_concept_id" in ckpt_vocab.columns
+            and "code_id" in ckpt_vocab.columns
+        ):
+            omop_to_ckpt: dict[int, int] = {}
+            for cid, k, oid in zip(
+                ckpt_vocab["code_id"].to_list(),
+                ckpt_vocab["canonical_key"].to_list(),
+                ckpt_vocab["omop_concept_id"].to_list(),
+                strict=False,
+            ):
+                if ":VAL:" not in str(k) and oid is not None and int(oid) > 0:
+                    omop_to_ckpt[int(oid)] = int(cid)
+            for idx_a, oid_a in enumerate(site_store.ontology_abs_omop_ids.tolist()):
+                ck = omop_to_ckpt.get(int(oid_a))
+                if ck is not None and ck >= 3:
+                    abs_to_ckpt[base_n + idx_a] = ck
+
+        recovered = 0
+        n_lim = min(orig_lut.size, indptr.size - 1)
+        for sc in range(3, n_lim):
+            if int(orig_lut[sc]) != UNK_ID:
+                continue
+            a0, a1 = int(indptr[sc]), int(indptr[sc + 1])
+            if a1 <= a0:
+                continue
+            best_ckpt = -1
+            best_lvl = 1 << 30
+            for pos in range(a0, a1):
+                aid = int(ancs[pos])
+                if 3 <= aid < orig_lut.size and int(orig_lut[aid]) >= 3:
+                    ck_id = int(orig_lut[aid])
+                elif aid in abs_to_ckpt:
+                    ck_id = abs_to_ckpt[aid]
+                else:
+                    continue
+                lv = int(lvls[pos]) if lvls is not None else 1
+                if lv < best_lvl:
+                    best_lvl = lv
+                    best_ckpt = ck_id
+            if best_ckpt >= 3:
+                lut[sc] = best_ckpt
+                recovered += 1
+        return VocabAligner(
+            site_to_ckpt=lut,
+            matched_concepts=self.matched_concepts + recovered,
+            total_site_concepts=self.total_site_concepts,
+        )
+
+
+def rollup_future_events_csr(
+    store: TimelineStore,
+    *,
+    fut_codes_site: NDArray[np.int64],
+    fut_codes_mapped: NDArray[np.int64],
+    fut_times_sec: NDArray[np.int64],
+    fut_num_q: NDArray[np.float32],
+    fut_num_z: NDArray[np.float32],
+    code_to_slot: NDArray[np.int32],
+    code_remap: NDArray[np.int32] | None = None,
+    exclude_numeric: bool = False,
+    include_num_z: bool = True,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float32], NDArray[np.float32]]:
+    """Single-source-of-truth vectorized OMOP ``concept_ancestor`` rollup onto target slots.
+
+    Supports both observed concepts and virtual abstract ontology IDs ``[base_vocab .. ont_vocab)``,
+    optional cross-site ``code_remap``, and FEMR's ``ValueType::NONE`` numeric exclusion filter.
+    """
+    if (
+        not store.has_ontology
+        or store.ontology_indptr is None
+        or store.ontology_ancestors is None
+        or fut_codes_site.size == 0
+    ):
+        return fut_codes_mapped, fut_times_sec, fut_num_q, fut_num_z
+
+    indptr = store.ontology_indptr
+    ancs = store.ontology_ancestors
+    v_lim = int(code_to_slot.size)
+    valid_c = (fut_codes_site >= 0) & (fut_codes_site < (indptr.size - 1))
+    if exclude_numeric and fut_num_q.size == fut_codes_site.size:
+        valid_c = valid_c & (~(np.isfinite(fut_num_q) & (fut_num_q >= 0.0)))
+    c_safe = np.where(valid_c, fut_codes_site, 0)
+    a0 = indptr[c_safe]
+    a1 = np.where(valid_c, indptr[c_safe + 1], a0)
+    cnts = (a1 - a0).astype(np.int64)
+    tot_anc = int(cnts.sum())
+    if tot_anc == 0:
+        return fut_codes_mapped, fut_times_sec, fut_num_q, fut_num_z
+
+    nz = np.flatnonzero(cnts > 0)
+    nz_cnts = cnts[nz]
+    starts = np.repeat(a0[nz], nz_cnts)
+    cum = np.cumsum(nz_cnts)
+    group_start = np.repeat(cum - nz_cnts, nz_cnts)
+    idx_in_anc = starts + (np.arange(tot_anc, dtype=np.int64) - group_start)
+    raw_anc = ancs[idx_in_anc].astype(np.int64)
+    if code_remap is not None:
+        in_lut = (raw_anc >= 0) & (raw_anc < code_remap.size)
+        anc_mapped = np.where(
+            in_lut,
+            code_remap[np.clip(raw_anc, 0, code_remap.size - 1)],
+            UNK_ID,
+        ).astype(np.int64)
+    else:
+        anc_mapped = raw_anc
+    in_vocab = (anc_mapped >= 3) & (anc_mapped < v_lim)
+    anc_safe = np.where(in_vocab, anc_mapped, 0)
+    anc_times = np.repeat(fut_times_sec[nz], nz_cnts)
+    keep_a = in_vocab & (code_to_slot[anc_safe] >= 0)
+    if not np.any(keep_a):
+        return fut_codes_mapped, fut_times_sec, fut_num_q, fut_num_z
+
+    ac_k = anc_safe[keep_a]
+    at_k = anc_times[keep_a]
+    n_add = int(ac_k.size)
+    out_z = (
+        np.concatenate([fut_num_z, np.zeros(n_add, dtype=np.float32)])
+        if include_num_z
+        else fut_num_z
+    )
+    return (
+        np.concatenate([fut_codes_mapped, ac_k]),
+        np.concatenate([fut_times_sec, at_k]),
+        np.concatenate([fut_num_q, np.full(n_add, -1.0, dtype=np.float32)]),
+        out_z,
+    )
+
 
 @dataclass
 class SurvivalTargetSpec:
-    """Disjoint patient-frequency survival target table and suffix-min extractor."""
+    """Disjoint patient-frequency or FEMR-entropy survival target table and suffix-min extractor."""
 
     vocab_size: int
     target_code_ids: NDArray[np.int64]
@@ -730,6 +1076,13 @@ class SurvivalTargetSpec:
     max_gap_days: float = 30.0
     open_vocab_tail: bool = False
     max_tail_pos_per_anchor: int = 8
+    base_vocab_size: int = 0
+    min_anchor_gap_sec: int = 0
+    min_anchor_age_sec: int = 0
+    daily_anchors: bool = False
+    exclude_numeric_targets: bool = False
+    half_open_bins: bool = False
+    abs_omop_concept_ids: tuple[int, ...] = ()
 
     @property
     def n_targets(self) -> int:
@@ -747,13 +1100,14 @@ class SurvivalTargetSpec:
         return 5 if self.val_quintiles else 4
 
     def open_vocab_mask(self) -> NDArray[np.bool_]:
-        """Boolean mask ``[V]`` of non-core clinical codes eligible for HT open-vocab survival."""
-        mask = np.ones(self.vocab_size, dtype=bool)
-        mask[: min(3, self.vocab_size)] = False
-        mask[self.code_to_slot >= 0] = False
-        mask[self.lab_to_base_slot >= 0] = False
+        """Boolean mask ``[V_base]`` of non-core codes eligible for HT open-vocab survival."""
+        v_base = self.base_vocab_size if self.base_vocab_size > 0 else self.vocab_size
+        mask = np.ones(v_base, dtype=bool)
+        mask[: min(3, v_base)] = False
+        mask[self.code_to_slot[:v_base] >= 0] = False
+        mask[self.lab_to_base_slot[:v_base] >= 0] = False
         for d in self.death_ids:
-            if 0 <= int(d) < self.vocab_size:
+            if 0 <= int(d) < v_base:
                 mask[int(d)] = False
         return mask
 
@@ -761,11 +1115,15 @@ class SurvivalTargetSpec:
         """Serialize target specification metadata into JSON-compatible dict."""
         return {
             "vocab_size": int(self.vocab_size),
+            "base_vocab_size": int(self.base_vocab_size),
             "target_code_ids": [int(x) for x in self.target_code_ids.tolist()],
             "target_tail_ids": [int(x) for x in self.target_tail_ids.tolist()],
             "is_death_target": [bool(x) for x in self.is_death_target.tolist()],
             "death_ids": [int(x) for x in self.death_ids],
-            "edges_days": [float(x) for x in self.edges_days],
+            "edges_days": [
+                "inf" if (math.isinf(float(x)) and float(x) > 0.0) else float(x)
+                for x in self.edges_days
+            ],
             "max_anchors_per_doc": int(self.max_anchors_per_doc),
             "crit_z_thresh": float(self.crit_z_thresh),
             "low_q_thresh": float(self.low_q_thresh),
@@ -776,6 +1134,12 @@ class SurvivalTargetSpec:
             "max_gap_days": float(self.max_gap_days),
             "open_vocab_tail": bool(self.open_vocab_tail),
             "max_tail_pos_per_anchor": int(self.max_tail_pos_per_anchor),
+            "min_anchor_gap_sec": int(self.min_anchor_gap_sec),
+            "min_anchor_age_sec": int(self.min_anchor_age_sec),
+            "daily_anchors": bool(self.daily_anchors),
+            "exclude_numeric_targets": bool(self.exclude_numeric_targets),
+            "half_open_bins": bool(self.half_open_bins),
+            "abs_omop_concept_ids": [int(x) for x in self.abs_omop_concept_ids],
         }
 
     @classmethod
@@ -809,15 +1173,20 @@ class SurvivalTargetSpec:
                 code_to_slot[cid] = slot
             elif tid == 1:
                 lab_to_base[cid] = slot
+        edges_parsed = tuple(
+            float("inf") if (x is None or str(x).lower() in ("inf", "+inf")) else float(x)
+            for x in d["edges_days"]
+        )
         return cls(
             vocab_size=v,
+            base_vocab_size=int(d.get("base_vocab_size", 0)),
             target_code_ids=t_codes,
             target_tail_ids=t_tails,
             is_death_target=t_death,
             code_to_slot=code_to_slot,
             lab_to_base_slot=lab_to_base,
             death_ids=tuple(int(x) for x in d.get("death_ids", ())),
-            edges_days=tuple(float(x) for x in d["edges_days"]),
+            edges_days=edges_parsed,
             max_anchors_per_doc=int(d.get("max_anchors_per_doc", 32)),
             crit_z_thresh=float(d.get("crit_z_thresh", 2.5)),
             low_q_thresh=float(d.get("low_q_thresh", 0.10)),
@@ -828,7 +1197,83 @@ class SurvivalTargetSpec:
             max_gap_days=float(d.get("max_gap_days", 30.0)),
             open_vocab_tail=bool(d.get("open_vocab_tail", False)),
             max_tail_pos_per_anchor=int(d.get("max_tail_pos_per_anchor", 8)),
+            min_anchor_gap_sec=int(d.get("min_anchor_gap_sec", 0)),
+            min_anchor_age_sec=int(d.get("min_anchor_age_sec", 0)),
+            daily_anchors=bool(d.get("daily_anchors", False)),
+            exclude_numeric_targets=bool(d.get("exclude_numeric_targets", False)),
+            half_open_bins=bool(d.get("half_open_bins", False)),
+            abs_omop_concept_ids=tuple(int(x) for x in d.get("abs_omop_concept_ids", ())),
         )
+
+    def _select_anchor_indices(
+        self,
+        *,
+        store: TimelineStore,
+        subj_idx: int,
+        s: int,
+        e: int,
+        t_chunk: NDArray[np.int64],
+        per_ev_cens: NDArray[np.int64],
+        death_sec_subj: int,
+        rng: np.random.Generator | None,
+    ) -> NDArray[np.int64]:
+        n_clin = int(t_chunk.size)
+        off0 = int(store.offsets[subj_idx])
+        off1 = int(store.offsets[subj_idx + 1])
+
+        is_ts_end = np.empty(n_clin, dtype=bool)
+        if self.daily_anchors:
+            day_sec = int(SEC_PER_DAY)
+            days = t_chunk // day_sec
+            if n_clin > 1:
+                is_ts_end[:-1] = days[:-1] < days[1:]
+            is_ts_end[-1] = (e == off1) or ((int(store.times_sec[e]) // day_sec) > int(days[-1]))
+        else:
+            if n_clin > 1:
+                is_ts_end[:-1] = t_chunk[:-1] < t_chunk[1:]
+            is_ts_end[-1] = (e == off1) or (int(store.times_sec[e]) > int(t_chunk[-1]))
+
+        # Chunk-start mid-timestamp guard: if chunk starts mid-simultaneous-timestamp, suppress
+        # placing an anchor on that truncated leading timestamp group.
+        if s > off0 and int(store.times_sec[s - 1]) == int(t_chunk[0]):
+            is_ts_end[t_chunk == t_chunk[0]] = False
+
+        if self.daily_anchors:
+            day_sec = int(SEC_PER_DAY)
+            days = t_chunk // day_sec
+            # Require strictly future calendar-day follow-up so partial-last-day anchors
+            # cannot be admitted solely to predict dropped same-day repeats.
+            elig = is_ts_end & (t_chunk < death_sec_subj) & ((per_ev_cens // day_sec) > days)
+        else:
+            elig = is_ts_end & (t_chunk < death_sec_subj) & ((per_ev_cens - t_chunk) > 1)
+        if self.min_anchor_age_sec > 0:
+            b_sec = int(store.birth_sec[subj_idx])
+            age_ok = (t_chunk - b_sec) >= int(self.min_anchor_age_sec)
+            if np.any(elig & age_ok):
+                elig = elig & age_ok
+
+        elig_idx = np.flatnonzero(elig)
+        if elig_idx.size == 0:
+            return elig_idx
+
+        if self.min_anchor_gap_sec > 0 and elig_idx.size > 1:
+            gap_s = int(self.min_anchor_gap_sec)
+            kept: list[int] = [int(elig_idx[0])]
+            last_t = int(t_chunk[elig_idx[0]])
+            for idx_i in elig_idx[1:].tolist():
+                ti = int(t_chunk[idx_i])
+                if ti - last_t >= gap_s:
+                    kept.append(idx_i)
+                    last_t = ti
+            elig_idx = np.asarray(kept, dtype=np.int64)
+
+        n_elig = int(elig_idx.size)
+        if self.max_anchors_per_doc > 0 and n_elig > int(self.max_anchors_per_doc):
+            k_anc = int(self.max_anchors_per_doc)
+            if rng is not None:
+                return np.sort(rng.choice(elig_idx, size=k_anc, replace=False))
+            return elig_idx[np.linspace(0, n_elig - 1, k_anc, dtype=np.int64)]
+        return elig_idx
 
     def compute_chunk_targets(
         self,
@@ -863,35 +1308,41 @@ class SurvivalTargetSpec:
             per_ev_obs_end = np.full(n_clin, int(obs_end_sec_subj), dtype=np.int64)
         per_ev_cens = np.minimum(per_ev_obs_end, int(death_sec_subj))
 
-        is_ts_end = np.empty(n_clin, dtype=bool)
-        if n_clin > 1:
-            is_ts_end[:-1] = t_chunk[:-1] < t_chunk[1:]
-        is_ts_end[-1] = (e == off1) or (int(store.times_sec[e]) > int(t_chunk[-1]))
-
-        elig = is_ts_end & (t_chunk < death_sec_subj) & ((per_ev_cens - t_chunk) > 1)
-        elig_idx = np.flatnonzero(elig)
-        n_elig = int(elig_idx.size)
-        if n_elig == 0:
+        a_j = self._select_anchor_indices(
+            store=store,
+            subj_idx=subj_idx,
+            s=s,
+            e=e,
+            t_chunk=t_chunk,
+            per_ev_cens=per_ev_cens,
+            death_sec_subj=death_sec_subj,
+            rng=rng,
+        )
+        if a_j.size == 0:
             return (
                 np.zeros(0, dtype=np.int64),
                 np.zeros(0, dtype=np.float32),
                 np.zeros((0, m_tot), dtype=np.float32),
             )
 
-        k_anc = min(n_elig, int(self.max_anchors_per_doc))
-        if k_anc < n_elig:
-            if rng is not None:
-                a_j = np.sort(rng.choice(elig_idx, size=k_anc, replace=False))
-            else:
-                a_j = elig_idx[np.linspace(0, n_elig - 1, k_anc, dtype=np.int64)]
-        else:
-            a_j = elig_idx
-
         anc_t_sec = t_chunk[a_j]
         anc_t_cens = per_ev_cens[a_j]
         max_cens_subj = int(np.max(anc_t_cens))
-        s_fut = s + int(a_j[0]) + 1
-        max_fut_sec = min(max_cens_subj, int(anc_t_sec[-1]) + math.ceil(h_max * SEC_PER_DAY) + 1)
+        # When daily_anchors=True, filter future targets strictly after calendar end-of-day
+        # (23:59:59) so same-day repeats dropped by dedup_same_day never leak as future targets,
+        # while still measuring dt from anc_t_sec (preserving exact dt=1.0d on date-only data).
+        if self.daily_anchors:
+            day_sec = int(SEC_PER_DAY)
+            anc_cut = (anc_t_sec // day_sec + 1) * day_sec - 1
+        else:
+            anc_cut = anc_t_sec
+        s_fut = s + int(np.searchsorted(store.times_sec[s:off1], int(anc_cut[0]), side="right"))
+        if math.isfinite(h_max):
+            max_fut_sec = min(
+                max_cens_subj, int(anc_t_sec[-1]) + math.ceil(h_max * SEC_PER_DAY) + 1
+            )
+        else:
+            max_fut_sec = max_cens_subj
         if s_fut < off1:
             ts_rem = store.times_sec[s_fut:off1]
             e_fut = s_fut + int(np.searchsorted(ts_rem, max_fut_sec, side="right"))
@@ -903,64 +1354,37 @@ class SurvivalTargetSpec:
             ft = np.asarray(store.times_sec[s_fut:e_fut], dtype=np.int64)
             fq = np.asarray(store.num_q[s_fut:e_fut], dtype=np.float32)
             fz = np.asarray(store.num_z[s_fut:e_fut], dtype=np.float32)
+            if self.exclude_numeric_targets and fc_site.size > 0:
+                non_num = ~(np.isfinite(fq) & (fq >= 0.0))
+                fc_site = fc_site[non_num]
+                ft = ft[non_num]
+                fq = fq[non_num]
+                fz = fz[non_num]
             if code_remap is not None:
                 fc_mapped = code_remap[np.clip(fc_site, 0, code_remap.size - 1)].astype(np.int64)
             else:
                 fc_mapped = fc_site
-            fc = np.clip(fc_mapped, 0, self.vocab_size - 1)
-            # Vectorized CSR ontology rollup in raw site ID space BEFORE code_remap (zero Python
-            # double loops and zero cross-site ID-space mismatch).
-            if (
-                rollup_ancestors
-                and store.ontology_indptr is not None
-                and store.ontology_ancestors is not None
-                and fc_site.size > 0
-            ):
-                indptr = store.ontology_indptr
-                ancs = store.ontology_ancestors
-                valid_c = (fc_site >= 0) & (fc_site < (indptr.size - 1))
-                c_safe = np.where(valid_c, fc_site, 0)
-                a0 = indptr[c_safe]
-                a1 = np.where(valid_c, indptr[c_safe + 1], a0)
-                cnts = (a1 - a0).astype(np.int64)
-                tot_anc = int(cnts.sum())
-                if tot_anc > 0:
-                    nz = np.flatnonzero(cnts > 0)
-                    nz_cnts = cnts[nz]
-                    nz_a0 = a0[nz]
-                    starts = np.repeat(nz_a0, nz_cnts)
-                    cum = np.cumsum(nz_cnts)
-                    group_start = np.repeat(cum - nz_cnts, nz_cnts)
-                    idx_in_anc = starts + (np.arange(tot_anc, dtype=np.int64) - group_start)
-                    raw_anc = ancs[idx_in_anc].astype(np.int64)
-                    if code_remap is not None:
-                        in_lut = (raw_anc >= 0) & (raw_anc < code_remap.size)
-                        anc_mapped = np.where(
-                            in_lut,
-                            code_remap[np.clip(raw_anc, 0, code_remap.size - 1)],
-                            UNK_ID,
-                        ).astype(np.int64)
-                    else:
-                        anc_mapped = raw_anc
-                    in_vocab = (anc_mapped >= 3) & (anc_mapped < self.vocab_size)
-                    anc_safe = np.where(in_vocab, anc_mapped, 0)
-                    anc_times = np.repeat(ft[nz], nz_cnts)
-                    # Keep only ancestors that actually map to a survival target slot
-                    keep_a = in_vocab & (self.code_to_slot[anc_safe] >= 0)
-                    if np.any(keep_a):
-                        ac_k = anc_safe[keep_a]
-                        at_k = anc_times[keep_a]
-                        fc = np.concatenate([fc, ac_k])
-                        ft = np.concatenate([ft, at_k])
-                        fq = np.concatenate([fq, np.full(ac_k.size, -1.0, dtype=np.float32)])
-                        fz = np.concatenate([fz, np.zeros(ac_k.size, dtype=np.float32)])
+            fc = np.clip(fc_mapped, 0, self.code_to_slot.size - 1)
+            if rollup_ancestors and fc_site.size > 0:
+                fc, ft, fq, fz = rollup_future_events_csr(
+                    store,
+                    fut_codes_site=fc_site,
+                    fut_codes_mapped=fc,
+                    fut_times_sec=ft,
+                    fut_num_q=fq,
+                    fut_num_z=fz,
+                    code_to_slot=self.code_to_slot,
+                    code_remap=code_remap,
+                    exclude_numeric=self.exclude_numeric_targets,
+                    include_num_z=True,
+                )
         else:
             fc = np.zeros(0, dtype=np.int64)
             ft = np.zeros(0, dtype=np.int64)
             fq = np.zeros(0, dtype=np.float32)
             fz = np.zeros(0, dtype=np.float32)
 
-        c_days_f16, next_dt_f16 = compute_suffix_min_targets(
+        c_days_f32, next_dt_f32 = compute_suffix_min_targets(
             anc_t_sec=anc_t_sec,
             t_cens_sec=anc_t_cens,
             fut_codes=fc,
@@ -975,8 +1399,9 @@ class SurvivalTargetSpec:
             low_q_thresh=self.low_q_thresh,
             high_q_thresh=self.high_q_thresh,
             val_quintiles=self.val_quintiles,
+            anc_cut_sec=anc_cut if self.daily_anchors else None,
         )
-        return (a_j + 1).astype(np.int64), c_days_f16, next_dt_f16
+        return (a_j + 1).astype(np.int64), c_days_f32, next_dt_f32
 
     def compute_chunk_targets_rich(
         self,
@@ -1021,35 +1446,37 @@ class SurvivalTargetSpec:
             per_ev_obs_end = np.full(n_clin, int(obs_end_sec_subj), dtype=np.int64)
         per_ev_cens = np.minimum(per_ev_obs_end, int(death_sec_subj))
 
-        is_ts_end = np.empty(n_clin, dtype=bool)
-        if n_clin > 1:
-            is_ts_end[:-1] = t_chunk[:-1] < t_chunk[1:]
-        is_ts_end[-1] = (e == off1) or (int(store.times_sec[e]) > int(t_chunk[-1]))
-
-        elig = is_ts_end & (t_chunk < death_sec_subj) & ((per_ev_cens - t_chunk) > 1)
-        elig_idx = np.flatnonzero(elig)
-        n_elig = int(elig_idx.size)
-        if n_elig == 0:
+        a_j = self._select_anchor_indices(
+            store=store,
+            subj_idx=subj_idx,
+            s=s,
+            e=e,
+            t_chunk=t_chunk,
+            per_ev_cens=per_ev_cens,
+            death_sec_subj=death_sec_subj,
+            rng=rng,
+        )
+        k_anc = int(a_j.size)
+        if k_anc == 0:
             return _empty()
-
-        k_anc = min(n_elig, int(self.max_anchors_per_doc))
-        if k_anc < n_elig:
-            if rng is not None:
-                a_j = np.sort(rng.choice(elig_idx, size=k_anc, replace=False))
-            else:
-                a_j = elig_idx[np.linspace(0, n_elig - 1, k_anc, dtype=np.int64)]
-        else:
-            a_j = elig_idx
 
         anc_t_sec = t_chunk[a_j]
         anc_t_cens = per_ev_cens[a_j]
         max_cens_subj = int(np.max(anc_t_cens))
-        s_fut = s + int(a_j[0]) + 1
+        if self.daily_anchors:
+            day_sec = int(SEC_PER_DAY)
+            anc_cut_r = (anc_t_sec // day_sec + 1) * day_sec - 1
+        else:
+            anc_cut_r = anc_t_sec
+        s_fut = s + int(np.searchsorted(store.times_sec[s:off1], int(anc_cut_r[0]), side="right"))
         gap_pad_sec = math.ceil(self.max_gap_days * SEC_PER_DAY) if self.sample_gap else 0
-        max_fut_sec = min(
-            max_cens_subj,
-            int(anc_t_sec[-1]) + math.ceil(h_max * SEC_PER_DAY) + gap_pad_sec + 1,
-        )
+        if math.isfinite(h_max):
+            max_fut_sec = min(
+                max_cens_subj,
+                int(anc_t_sec[-1]) + math.ceil(h_max * SEC_PER_DAY) + gap_pad_sec + 1,
+            )
+        else:
+            max_fut_sec = max_cens_subj
         if s_fut < off1:
             ts_rem = store.times_sec[s_fut:off1]
             e_fut = s_fut + int(np.searchsorted(ts_rem, max_fut_sec, side="right"))
@@ -1069,54 +1496,22 @@ class SurvivalTargetSpec:
                 fc_mapped = code_remap[np.clip(fc_site, 0, code_remap.size - 1)].astype(np.int64)
             else:
                 fc_mapped = fc_site
-            fc = np.clip(fc_mapped, 0, self.vocab_size - 1)
-            # Optional CSR ontology rollup for core targets
+            fc = np.clip(fc_mapped, 0, self.code_to_slot.size - 1)
             fc_raw_for_tail = fc
             ft_raw_for_tail = ft
-            if (
-                rollup_ancestors
-                and store.ontology_indptr is not None
-                and store.ontology_ancestors is not None
-                and fc_site.size > 0
-            ):
-                indptr = store.ontology_indptr
-                ancs = store.ontology_ancestors
-                valid_c = (fc_site >= 0) & (fc_site < (indptr.size - 1))
-                c_safe = np.where(valid_c, fc_site, 0)
-                a0 = indptr[c_safe]
-                a1 = np.where(valid_c, indptr[c_safe + 1], a0)
-                cnts = (a1 - a0).astype(np.int64)
-                tot_anc = int(cnts.sum())
-                if tot_anc > 0:
-                    nz = np.flatnonzero(cnts > 0)
-                    nz_cnts = cnts[nz]
-                    nz_a0 = a0[nz]
-                    starts = np.repeat(nz_a0, nz_cnts)
-                    cum = np.cumsum(nz_cnts)
-                    group_start = np.repeat(cum - nz_cnts, nz_cnts)
-                    idx_in_anc = starts + (np.arange(tot_anc, dtype=np.int64) - group_start)
-                    raw_anc = ancs[idx_in_anc].astype(np.int64)
-                    if code_remap is not None:
-                        in_lut = (raw_anc >= 0) & (raw_anc < code_remap.size)
-                        anc_mapped = np.where(
-                            in_lut,
-                            code_remap[np.clip(raw_anc, 0, code_remap.size - 1)],
-                            UNK_ID,
-                        ).astype(np.int64)
-                    else:
-                        anc_mapped = raw_anc
-                    in_vocab = (anc_mapped >= 3) & (anc_mapped < self.vocab_size)
-                    anc_safe = np.where(in_vocab, anc_mapped, 0)
-                    anc_times = np.repeat(ft[nz], nz_cnts)
-                    keep_a = in_vocab & (self.code_to_slot[anc_safe] >= 0)
-                    if np.any(keep_a):
-                        ac_k = anc_safe[keep_a]
-                        at_k = anc_times[keep_a]
-                        fc = np.concatenate([fc, ac_k])
-                        ft = np.concatenate([ft, at_k])
-                        fq = np.concatenate([fq, np.full(ac_k.size, -1.0, dtype=np.float32)])
-                        if not self.val_quintiles:
-                            fz = np.concatenate([fz, np.zeros(ac_k.size, dtype=np.float32)])
+            if rollup_ancestors and fc_site.size > 0:
+                fc, ft, fq, fz = rollup_future_events_csr(
+                    store,
+                    fut_codes_site=fc_site,
+                    fut_codes_mapped=fc,
+                    fut_times_sec=ft,
+                    fut_num_q=fq,
+                    fut_num_z=fz,
+                    code_to_slot=self.code_to_slot,
+                    code_remap=code_remap,
+                    exclude_numeric=self.exclude_numeric_targets,
+                    include_num_z=not self.val_quintiles,
+                )
         else:
             fc = np.zeros(0, dtype=np.int64)
             ft = np.zeros(0, dtype=np.int64)
@@ -1172,6 +1567,7 @@ class SurvivalTargetSpec:
             low_q_thresh=self.low_q_thresh,
             high_q_thresh=self.high_q_thresh,
             val_quintiles=self.val_quintiles,
+            anc_cut_sec=anc_cut_r if self.daily_anchors else None,
         )
         res_out: dict[str, NDArray[Any]] = {
             "anc_pos": (a_j + 1).astype(np.int64),
@@ -1211,55 +1607,122 @@ def build_survival_target_spec(
     val_quintiles: bool = False,
     sample_gap: bool = False,
     open_vocab_tail: bool = False,
+    selection: Literal["freq", "femr_entropy"] = "freq",
+    include_abstract_ancestors: bool = False,
+    min_anchor_gap_sec: int = 0,
+    min_anchor_age_sec: int = 0,
+    daily_anchors: bool = False,
+    exclude_numeric_targets: bool = False,
+    half_open_bins: bool = False,
 ) -> SurvivalTargetSpec:
-    """Build disjoint unique-patient-frequency survival target set strictly on the train split."""
-    v = store.vocab_size
-    pf = store.compute_unique_patient_freq()
-    if (
-        rollup_ontology
-        and store.ontology_indptr is not None
-        and store.ontology_ancestors is not None
-    ):
-        # Roll up child patient counts into observed ancestor concepts while filtering out
-        # ubiquitous root ontology nodes (>50% prevalence) so MOTOR targets stay clinically rich.
-        pf_rolled = pf.copy()
-        indptr = store.ontology_indptr
-        ancs = store.ontology_ancestors
-        for cid in range(3, min(v, indptr.size - 1)):
-            c_freq = int(pf[cid])
-            if c_freq <= 0:
-                continue
-            a0, a1 = int(indptr[cid]), int(indptr[cid + 1])
-            if a1 > a0:
-                a_ids = ancs[a0:a1]
-                valid_a = a_ids[(a_ids >= 3) & (a_ids < v)]
-                if valid_a.size > 0:
-                    pf_rolled[valid_a] = np.minimum(store.n_subjects, pf_rolled[valid_a] + c_freq)
-        if store.n_subjects >= 20:
-            # Exclude ultra-broad root ancestors (>50% rolled prevalence) that weren't already
-            # prevalent leaf concepts, matching FEMR's exclusion of uninformative root nodes.
-            root_mask = (pf_rolled > int(0.5 * store.n_subjects)) & (pf_rolled > pf)
-            pf_rolled = np.where(root_mask, pf, pf_rolled)
-        pf = pf_rolled
+    """Build disjoint survival target set strictly on the train split.
+
+    Supports ``selection="freq"`` (unique-patient frequency) and ``selection="femr_entropy"``
+    (exact Stanford FEMR conditional hierarchical Shannon entropy over exact unique-patient
+    union counts across observed leaves and optional abstract OMOP ontology ancestors).
+    """
+    base_v = store.vocab_size
+    use_abs = bool(
+        include_abstract_ancestors
+        and rollup_ontology
+        and store.has_ontology
+        and store.ontology_vocab_size > base_v
+    )
+    v = store.ontology_vocab_size if use_abs else base_v
+
+    if rollup_ontology and store.has_ontology:
+        pf_rolled, n_used = store.compute_unique_patient_freq_rolled(
+            exclude_numeric=exclude_numeric_targets,
+            include_abstract=use_abs,
+        )
+        pf_base = store.compute_unique_patient_freq()
+    else:
+        pf_base = store.compute_unique_patient_freq()
+        pf_rolled = pf_base[:v].copy()
+        n_used = max(1, store.n_subjects)
 
     d_ids = (
         store.detect_death_ids()
         if death_ids is None
-        else [int(c) for c in death_ids if 3 <= int(c) < v]
+        else [int(c) for c in death_ids if 3 <= int(c) < base_v]
     )
-    death_cids = [c for c in sorted(set(d_ids)) if pf[c] > 0]
+    death_cids = [c for c in sorted(set(d_ids)) if pf_base[c] > 0]
     death_set = set(death_cids)
 
-    lab_pf = np.where(store.has_num_stats[:v], pf, 0)
+    lab_pf = np.where(store.has_num_stats[:base_v], pf_base, 0)
     for c in death_set:
         lab_pf[c] = 0
     lab_cids = [int(c) for c in np.argsort(-lab_pf) if lab_pf[c] > 0][: int(n_lab_targets)]
     lab_set = set(lab_cids)
 
-    code_pf = pf.copy() if include_numeric_in_codes else np.where(~store.has_num_stats[:v], pf, 0)
-    for c in death_set | lab_set:
-        code_pf[c] = 0
-    code_cids = [int(c) for c in np.argsort(-code_pf) if code_pf[c] > 0][: int(n_code_targets)]
+    is_num_mask = np.zeros(v, dtype=bool)
+    is_num_mask[:base_v] = store.has_num_stats[:base_v]
+
+    if selection == "femr_entropy":
+        # Exact FEMR create_survival_dictionary.cc:195-214 conditional hierarchical Shannon entropy:
+        #   baseline(c) = min(1.0, min_{p in ancestors(c)} P(p))
+        #   w = P(c) / baseline(c)
+        #   info(c) = baseline(c) * (w * ln(w) + (1 - w) * ln(1 - w))   [most negative first]
+        probs = pf_rolled.astype(np.float64) / float(max(1, n_used))
+        indptr = store.ontology_indptr
+        ancs = store.ontology_ancestors
+        abs_indptr = store.ontology_abs_indptr
+        abs_ancs = store.ontology_abs_ancestors
+        scored: list[tuple[float, int, int]] = []
+        for cid in range(3, v):
+            if cid in death_set or cid in lab_set:
+                continue
+            if (not include_numeric_in_codes) and is_num_mask[cid]:
+                continue
+            cnt = int(pf_rolled[cid])
+            if cnt <= 0:
+                continue
+            p_c = float(probs[cid])
+            baseline = 1.0
+            if store.has_ontology and indptr is not None and ancs is not None:
+                if cid < (indptr.size - 1):
+                    a0, a1 = int(indptr[cid]), int(indptr[cid + 1])
+                    if a1 > a0:
+                        pa = ancs[a0:a1]
+                        pa = pa[(pa >= 3) & (pa < v)]
+                        if pa.size > 0:
+                            pp = probs[pa]
+                            pos_p = pp[pp > 0.0]
+                            if pos_p.size > 0:
+                                baseline = min(baseline, float(np.min(pos_p)))
+                elif cid >= base_v and abs_indptr is not None and abs_ancs is not None:
+                    ai = cid - base_v
+                    if ai < (abs_indptr.size - 1):
+                        a0, a1 = int(abs_indptr[ai]), int(abs_indptr[ai + 1])
+                        if a1 > a0:
+                            pa = abs_ancs[a0:a1]
+                            pa = pa[(pa >= 3) & (pa < v)]
+                            if pa.size > 0:
+                                pp = probs[pa]
+                                pos_p = pp[pp > 0.0]
+                                if pos_p.size > 0:
+                                    baseline = min(baseline, float(np.min(pos_p)))
+            w = min(1.0, p_c / baseline) if baseline > 0.0 else 0.0
+            if 0.0 < w < 1.0:
+                info = baseline * (w * math.log(w) + (1.0 - w) * math.log(1.0 - w))
+            else:
+                info = 0.0
+            scored.append((info, -cnt, cid))
+        scored.sort()
+        code_cids = [cid for _, _, cid in scored[: int(n_code_targets)]]
+    else:
+        pf = pf_rolled.copy()
+        if rollup_ontology and store.has_ontology and n_used >= 20:
+            # Exclude ultra-broad rolled root ancestors (>50% union prevalence) that weren't
+            # already prevalent leaf concepts.
+            base_pad = np.zeros(v, dtype=np.int64)
+            base_pad[:base_v] = pf_base[:base_v]
+            root_mask = (pf > int(0.5 * n_used)) & (pf > base_pad)
+            pf = np.where(root_mask, base_pad, pf)
+        code_pf = pf.copy() if include_numeric_in_codes else np.where(~is_num_mask, pf, 0)
+        for c in death_set | lab_set:
+            code_pf[c] = 0
+        code_cids = [int(c) for c in np.argsort(-code_pf) if code_pf[c] > 0][: int(n_code_targets)]
 
     t_codes: list[int] = []
     t_tails: list[int] = []
@@ -1285,8 +1748,14 @@ def build_survival_target_spec(
             t_tails.append(tail_id)
             t_is_death.append(False)
 
+    abs_omop = (
+        tuple(int(x) for x in store.ontology_abs_omop_ids.tolist())
+        if (use_abs and store.ontology_abs_omop_ids is not None)
+        else ()
+    )
     return SurvivalTargetSpec(
         vocab_size=v,
+        base_vocab_size=base_v,
         target_code_ids=np.array(t_codes, dtype=np.int64),
         target_tail_ids=np.array(t_tails, dtype=np.int64),
         is_death_target=np.array(t_is_death, dtype=bool),
@@ -1300,4 +1769,10 @@ def build_survival_target_spec(
         val_quintiles=bool(val_quintiles),
         sample_gap=bool(sample_gap),
         open_vocab_tail=bool(open_vocab_tail),
+        min_anchor_gap_sec=int(min_anchor_gap_sec),
+        min_anchor_age_sec=int(min_anchor_age_sec),
+        daily_anchors=bool(daily_anchors),
+        exclude_numeric_targets=bool(exclude_numeric_targets),
+        half_open_bins=bool(half_open_bins),
+        abs_omop_concept_ids=abs_omop,
     )

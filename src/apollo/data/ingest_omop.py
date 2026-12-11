@@ -357,23 +357,27 @@ def _export_ontology_csr(
     *,
     min_patient_count: int = 5,
     n_train_subjects: int = 0,
+    max_abstract_ancestors: int = 16384,
 ) -> tuple[pl.DataFrame, bool]:
     """Export CSR ``ontology.npz`` from ``concept_ancestor`` without bloating ``vocab.parquet``.
 
     Observed concepts keep IDs ``[0..base_vocab-1]`` so non-MOTOR recipes pay zero dead softmax
-    or hazard parameters. Frequent mid-level abstract ancestors (``min_levels <= 3``, rolled-up
-    prevalence ``<= 50%`` when ``n_train_subjects >= 20``) are assigned virtual ontology IDs
-    ``[base_vocab..ont_vocab_size-1]`` inside ``ontology.npz`` exclusively for MOTOR's
-    ``HierarchicalTokenEmbedding``.
+    or hazard parameters. Abstract OMOP ancestors reachable from observed concepts are assigned
+    virtual ontology IDs ``[base_vocab..ont_vocab_size-1]`` inside ``ontology.npz`` (together with
+    ``abs_omop_concept_ids`` and ``abs_indptr``/``abs_ancestors`` DAG edges) for MOTOR's
+    ``HierarchicalTokenEmbedding``, ontology rollup, and conditional hierarchical entropy targets.
     """
+    del n_train_subjects
     ca_cols = _table_columns(con, schema, "concept_ancestor")
     if not {"descendant_concept_id", "ancestor_concept_id"}.issubset(ca_cols):
         return vocab_df, False
     has_min_lvl = "min_levels_of_separation" in ca_cols
-    min_col = "CAST(min_levels_of_separation AS SMALLINT)" if has_min_lvl else "CAST(1 AS SMALLINT)"
-    lvl_filter = (
-        "AND CAST(ca.min_levels_of_separation AS INTEGER) BETWEEN 1 AND 3" if has_min_lvl else ""
+    min_col = (
+        "MIN(CAST(ca.min_levels_of_separation AS SMALLINT))"
+        if has_min_lvl
+        else "CAST(1 AS SMALLINT)"
     )
+    lvl_filter = "AND CAST(ca.min_levels_of_separation AS INTEGER) >= 1" if has_min_lvl else ""
     omop_leaf = vocab_df.filter(
         (pl.col("omop_concept_id") > 0) & ~pl.col("canonical_key").str.contains(":VAL:")
     ).select(["omop_concept_id", "code_id", "train_patient_count"])
@@ -381,8 +385,6 @@ def _export_ontology_csr(
         return vocab_df, False
 
     con.register("_omop_leaf", omop_leaf.to_arrow())
-    max_cap = max(int(min_patient_count), int(0.5 * n_train_subjects))
-    max_pf_clause = f"AND SUM(d.train_patient_count) <= {max_cap}" if n_train_subjects >= 20 else ""
     abs_df = _query_pl(
         con,
         f"""
@@ -398,14 +400,14 @@ def _export_ontology_csr(
           {lvl_filter}
         GROUP BY 1
         HAVING SUM(d.train_patient_count) >= {int(min_patient_count)}
-          {max_pf_clause}
         ORDER BY approx_pf DESC, anc_cid ASC
-        LIMIT 4096
+        LIMIT {int(max_abstract_ancestors)}
         """,
     )
     base_n = vocab_df.height
     omop_map_leaf = omop_leaf.select(["omop_concept_id", "code_id"])
     if abs_df.height > 0:
+        abs_omop_ids = abs_df["anc_cid"].cast(pl.Int64).to_numpy().astype(np.int64)
         abs_map = pl.DataFrame(
             {
                 "omop_concept_id": abs_df["anc_cid"].cast(pl.Int64),
@@ -415,6 +417,13 @@ def _export_ontology_csr(
         anc_lookup = pl.concat([omop_map_leaf, abs_map], how="vertical")
         ont_vocab_size = base_n + abs_df.height
     else:
+        abs_omop_ids = np.zeros(0, dtype=np.int64)
+        abs_map = pl.DataFrame(
+            {
+                "omop_concept_id": pl.Series([], dtype=pl.Int64),
+                "code_id": pl.Series([], dtype=pl.Int32),
+            }
+        )
         anc_lookup = omop_map_leaf
         ont_vocab_size = base_n
 
@@ -430,6 +439,7 @@ def _export_ontology_csr(
         INNER JOIN _omop_leaf_map d ON CAST(ca.descendant_concept_id AS BIGINT) = d.omop_concept_id
         INNER JOIN _omop_anc_map a ON CAST(ca.ancestor_concept_id AS BIGINT) = a.omop_concept_id
         WHERE d.code_id <> a.code_id
+        GROUP BY 1, 2
         ORDER BY child_id, ancestor_id
         """
     ).fetchnumpy()
@@ -439,12 +449,41 @@ def _export_ontology_csr(
     indptr = np.zeros(base_n + 1, dtype=np.int64)
     if child.size > 0:
         indptr[1:] = np.cumsum(np.bincount(child, minlength=base_n), dtype=np.int64)
+
+    n_abs = int(abs_omop_ids.size)
+    abs_indptr = np.zeros(n_abs + 1, dtype=np.int64)
+    abs_anc = np.zeros(0, dtype=np.int32)
+    if n_abs > 0:
+        con.register("_omop_abs_map", abs_map.to_arrow())
+        abs_edges = con.execute(
+            f"""
+            SELECT
+                (d.code_id - {base_n})::INTEGER AS abs_idx,
+                a.code_id AS ancestor_id
+            FROM {q_schema}."concept_ancestor" ca
+            INNER JOIN _omop_abs_map d
+              ON CAST(ca.descendant_concept_id AS BIGINT) = d.omop_concept_id
+            INNER JOIN _omop_anc_map a
+              ON CAST(ca.ancestor_concept_id AS BIGINT) = a.omop_concept_id
+            WHERE d.code_id <> a.code_id
+            GROUP BY 1, 2
+            ORDER BY abs_idx, ancestor_id
+            """
+        ).fetchnumpy()
+        ac = np.asarray(abs_edges["abs_idx"], dtype=np.int32)
+        abs_anc = np.asarray(abs_edges["ancestor_id"], dtype=np.int32)
+        if ac.size > 0:
+            abs_indptr[1:] = np.cumsum(np.bincount(ac, minlength=n_abs), dtype=np.int64)
+
     np.savez_compressed(
         root / "ontology.npz",
         indptr=indptr,
         ancestors=anc,
         min_levels=lvl,
         ont_vocab_size=np.int64(ont_vocab_size),
+        abs_omop_concept_ids=abs_omop_ids,
+        abs_indptr=abs_indptr,
+        abs_ancestors=abs_anc,
     )
     return vocab_df, True
 

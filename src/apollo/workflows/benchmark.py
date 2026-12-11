@@ -79,9 +79,13 @@ def _sha256_file_if_exists(path: Path) -> str | None:
     return h.hexdigest()
 
 
-def _expected_adapt_stages(mode: str) -> tuple[str, ...]:
+def _expected_adapt_stages(mode: str, readout: str = "ep") -> tuple[str, ...]:
+    is_lin = mode == "linear_probe" or readout in ("linear", "canonical_linear")
+    probe_stage = "linear_probe" if is_lin else "ep_probe"
     if mode == "both":
-        return ("ep_probe", "ft")
+        return (probe_stage, "ft")
+    if mode in ("ep_probe", "linear_probe"):
+        return (probe_stage,)
     return (mode,)
 
 
@@ -150,7 +154,7 @@ def benchmark_recipes(
     stores = open_store(store) if isinstance(store, (str, Path)) else store
     od = Path(out_dir)
     od.mkdir(parents=True, exist_ok=True)
-    exp_stages = _expected_adapt_stages(adapt_spec.mode)
+    exp_stages = _expected_adapt_stages(adapt_spec.mode, adapt_spec.readout)
     store_fp = _store_fingerprint(stores)
     cohort_fp = _cohort_fingerprint(cohort)
     refs_fp = (
@@ -273,6 +277,7 @@ def benchmark_recipes(
                 "task_name": cohort.name,
                 "task_type": cohort.task_type,
                 "total_params": _opt_int(pt_summary.get("total_params"), 0),
+                "non_embedding_params": _opt_int(pt_summary.get("non_embedding_params"), 0),
                 "tokens_seen": _opt_int(pt_summary.get("tokens_seen"), 0),
                 "pretrain_tok_per_s": _opt_float(pt_summary.get("mean_tok_per_s"), 0.0),
                 "pretrain_seconds": pt_sec,

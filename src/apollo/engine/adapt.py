@@ -16,6 +16,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from numpy.typing import NDArray
+from scipy.optimize import minimize
+from scipy.special import expit
 from torch.utils.data import DataLoader
 
 from apollo._kernels.binning import EthosTokenLayout
@@ -241,7 +243,7 @@ def _split_decay_groups(
             if not p.requires_grad or id(p) in seen:
                 continue
             seen.add(id(p))
-            is_emb = "code_emb" in name or "tail_emb" in name
+            is_emb = "code_emb" in name or "tail_emb" in name or "num_decile" in name
             is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
             is_query = "queries" in name
             if p.ndim >= 2 and not is_emb and not is_bias and not is_query and weight_decay > 0.0:
@@ -281,7 +283,7 @@ def build_llrd_optimizer(
             if not p.requires_grad or id(p) in seen:
                 continue
             seen.add(id(p))
-            is_emb = "code_emb" in name or "tail_emb" in name
+            is_emb = "code_emb" in name or "tail_emb" in name or "num_decile" in name
             is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
             is_query = "queries" in name
             is_scale = "x0_res_scale" in name or "x0_in_scale" in name
@@ -301,7 +303,21 @@ def build_llrd_optimizer(
         if nodec:
             groups.append({"params": nodec, "lr": lr, "weight_decay": 0.0})
 
-    if clf.prompt_head is not None:
+    if clf.motor_canon_surv is not None:
+        # Route pretrained 3.14M final_layer to lr_backbone + bb_wd (matching LLRD & L2-SP);
+        # route only the newly fitted low-rank cause_weight / cause_bias to lr_head.
+        add_mod(clf.motor_canon_surv.final_layer, lr_backbone, wd=bb_wd)
+        cw = clf.motor_canon_surv.cause_weight
+        cb = clf.motor_canon_surv.cause_bias
+        if cw.requires_grad and id(cw) not in seen:
+            seen.add(id(cw))
+            groups.append({"params": [cw], "lr": lr_head, "weight_decay": weight_decay})
+        if cb.requires_grad and id(cb) not in seen:
+            seen.add(id(cb))
+            groups.append({"params": [cb], "lr": lr_head, "weight_decay": 0.0})
+    elif clf.canon_lin is not None:
+        add_mod(clf.canon_lin, lr_head, wd=weight_decay)
+    elif clf.prompt_head is not None:
         add_mod(clf.prompt_head, lr_head, wd=weight_decay)
         add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
         surv_h = getattr(clf.model, "surv_head", None)
@@ -509,14 +525,16 @@ def _resolve_zeroshot_targets(
     ckpt_vocab: pl.DataFrame | None,
     code_remap: NDArray[np.int32] | None,
     death_ids: Sequence[int],
+    surv_spec: SurvivalTargetSpec | None = None,
 ) -> list[tuple[int, int]]:
     """Resolve user zero-shot target specs into deduplicated ``(ckpt_code_id, tail_id)`` pairs.
 
-    Supports internal integer vocab IDs, ``"id:<int>"``, ``"omop:<concept_id>"``, bare OMOP
-    concept IDs (with fallback to internal ID when no OMOP concept matches), canonical code
-    strings, and lab-tail suffixes (``:crit_low``, ``:very_low``, ``:low``, ``:high``,
-    ``:crit_high``, ``:very_high``, ``:tail1``..``:tail4``). Fails closed with ``SpecError``
-    when any explicit target cannot be resolved or when omitted targets have no ``death_ids``.
+    Supports internal integer vocab IDs, ``"id:<int>"``, ``"omop:<concept_id>"`` (including
+    abstract OMOP ontology ancestor targets persisted in ``surv_spec.abs_omop_concept_ids``),
+    bare OMOP concept IDs, canonical code strings, and lab-tail suffixes (``:crit_low``,
+    ``:very_low``, ``:low``, ``:high``, ``:crit_high``, ``:very_high``, ``:tail1``..``:tail4``).
+    Fails closed with ``SpecError`` when any explicit target cannot be resolved or when omitted
+    targets have no ``death_ids``.
     """
     if not raw_targets:
         d_valid = sorted({int(c) for c in death_ids if 3 <= int(c) < vocab_size})
@@ -530,6 +548,16 @@ def _resolve_zeroshot_targets(
 
     site_keys, site_omop = _vocab_lookup_maps(site_vocab)
     ckpt_keys, ckpt_omop = _vocab_lookup_maps(ckpt_vocab)
+    max_id = int(vocab_size)
+    if surv_spec is not None and surv_spec.abs_omop_concept_ids:
+        base_v = surv_spec.base_vocab_size if surv_spec.base_vocab_size > 0 else int(vocab_size)
+        max_id = max(max_id, int(surv_spec.vocab_size))
+        for idx_a, omop_a in enumerate(surv_spec.abs_omop_concept_ids):
+            vid = base_v + idx_a
+            if 3 <= vid < max_id and int(omop_a) > 0:
+                ckpt_omop.setdefault(int(omop_a), [])
+                if vid not in ckpt_omop[int(omop_a)]:
+                    ckpt_omop[int(omop_a)].append(vid)
 
     def _remap_site_ids(site_cids: Sequence[int]) -> list[int]:
         out: list[int] = []
@@ -538,9 +566,9 @@ def _resolve_zeroshot_targets(
             if code_remap is not None:
                 if 0 <= sci < code_remap.size:
                     mapped = int(code_remap[sci])
-                    if 3 <= mapped < vocab_size and mapped not in out:
+                    if 3 <= mapped < max_id and mapped not in out:
                         out.append(mapped)
-            elif 3 <= sci < vocab_size and sci not in out:
+            elif 3 <= sci < max_id and sci not in out:
                 out.append(sci)
         return out
 
@@ -591,18 +619,18 @@ def _resolve_zeroshot_targets(
             # Resolve against checkpoint vocab first so external :VAL: rows never shadow checkpoint
             # concepts and all checkpoint domain synonyms are retained.
             if omop_id in ckpt_omop:
-                matched = [c for c in ckpt_omop[omop_id] if 3 <= c < vocab_size]
+                matched = [c for c in ckpt_omop[omop_id] if 3 <= c < max_id]
             if not matched and omop_id in site_omop:
                 matched = _remap_site_ids(site_omop[omop_id])
         else:
             if s in ckpt_keys:
-                matched = [c for c in ckpt_keys[s] if 3 <= c < vocab_size]
+                matched = [c for c in ckpt_keys[s] if 3 <= c < max_id]
             if not matched and s in site_keys:
                 matched = _remap_site_ids(site_keys[s])
             if not matched and s.isdigit():
                 num_val = int(s)
                 if num_val in ckpt_omop:
-                    matched = [c for c in ckpt_omop[num_val] if 3 <= c < vocab_size]
+                    matched = [c for c in ckpt_omop[num_val] if 3 <= c < max_id]
                 if not matched and num_val in site_omop:
                     matched = _remap_site_ids(site_omop[num_val])
                 # Never fall back from an unmatched OMOP concept ID to an unrelated internal vocab
@@ -945,6 +973,404 @@ def _predict_zeroshot_probs(
     return probs, meta
 
 
+_FEMR_L2_GRID: tuple[float, ...] = tuple(
+    float(x) for x in np.concatenate([np.logspace(1.0, -5.0, 19), np.array([0.0])])
+)
+
+
+@torch.no_grad()
+def _extract_frozen_last_features(
+    clf: DownstreamClassifier,
+    split_ds: DownstreamViewDataset,
+    *,
+    pack_tokens: int,
+    device: torch.device,
+    num_workers: int,
+    cached_batches: list[PackedBatch] | None = None,
+) -> NDArray[np.float32]:
+    """Single-pass frozen feature extraction: ``[N, K_act, D-1]`` for MOTOR surv or ``[N, H]``."""
+    clf.model.eval()
+    n_s = len(split_ds)
+    use_motor_surv = clf.motor_canon_surv is not None
+    if use_motor_surv:
+        assert clf.motor_canon_surv is not None
+        out = np.zeros(
+            (n_s, clf.motor_canon_surv.n_active_bins, clf.motor_canon_surv.dim - 1),
+            dtype=np.float32,
+        )
+    else:
+        out = np.zeros((n_s, clf.model.spec.hidden_size), dtype=np.float32)
+    if n_s == 0:
+        return out
+
+    if cached_batches is not None:
+        b_iter: Any = cached_batches
+    else:
+        s_samp = PackedBatchSampler(split_ds.exact_lens, pack_tokens=pack_tokens, shuffle=False)
+        s_col = functools.partial(collate_packed, fixed_total_len=pack_tokens, strict_no_drop=True)
+        b_iter = DataLoader(
+            split_ds,
+            batch_sampler=s_samp,
+            num_workers=num_workers,
+            pin_memory=(device.type == "cuda"),
+            collate_fn=s_col,
+        )
+    use_amp = device.type == "cuda"
+    for b_s in b_iter:
+        bg_s = b_s.to(device)
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+            h_s = clf.model.encode(bg_s)
+        h_last = h_s[0, bg_s.last_idx].float()
+        if use_motor_surv:
+            assert clf.motor_canon_surv is not None
+            feat = clf.motor_canon_surv.project_binned(h_last)
+        else:
+            feat = h_last
+        loc = b_s.row_indices.numpy()
+        out[loc] = feat.detach().cpu().numpy().astype(np.float32)
+    return out
+
+
+def _matvec_f64(
+    mat: NDArray[np.float32] | NDArray[np.float64],
+    vec: NDArray[np.float64],
+    chunk_rows: int = 65536,
+) -> NDArray[np.float64]:
+    """Exact float64 matrix-vector product (chunked for large float32 matrices to bound RAM)."""
+    if mat.dtype == np.float64:
+        return np.asarray(mat @ vec, dtype=np.float64)
+    n_rows = mat.shape[0]
+    if n_rows <= chunk_rows:
+        return np.asarray(mat.astype(np.float64) @ vec, dtype=np.float64)
+    out = np.empty(n_rows, dtype=np.float64)
+    for r0 in range(0, n_rows, chunk_rows):
+        r1 = min(n_rows, r0 + chunk_rows)
+        out[r0:r1] = mat[r0:r1].astype(np.float64) @ vec
+    return out
+
+
+def _rmatvec_f64(
+    mat: NDArray[np.float32] | NDArray[np.float64],
+    vec: NDArray[np.float64],
+    chunk_rows: int = 65536,
+) -> NDArray[np.float64]:
+    """Exact float64 transposed matrix-vector product ``mat.T @ vec``."""
+    if mat.dtype == np.float64:
+        return np.asarray(mat.T @ vec, dtype=np.float64)
+    n_rows, n_cols = mat.shape
+    if n_rows <= chunk_rows:
+        return np.asarray(mat.astype(np.float64).T @ vec, dtype=np.float64)
+    out = np.zeros(n_cols, dtype=np.float64)
+    for r0 in range(0, n_rows, chunk_rows):
+        r1 = min(n_rows, r0 + chunk_rows)
+        out += mat[r0:r1].astype(np.float64).T @ vec[r0:r1]
+    return out
+
+
+def _maybe_upcast_f64(
+    arr: NDArray[np.float32], max_bytes: int = 512_000_000
+) -> NDArray[np.float32] | NDArray[np.float64]:
+    """Upcast feature matrix to float64 once outside L2 sweep when <= ``max_bytes``."""
+    return arr.astype(np.float64) if arr.nbytes * 2 <= max_bytes else arr
+
+
+def _solve_l2_logistic_lbfgs(
+    x_tr: NDArray[np.float32] | NDArray[np.float64],
+    y_tr: NDArray[np.float64],
+    l2: float,
+    theta_init: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Exact float64 convex L2-regularized logistic regression via L-BFGS-B."""
+    n_tr = float(max(1, x_tr.shape[0]))
+    l2_f = float(l2)
+
+    def _obj_grad(theta: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+        w = theta[:-1]
+        b = float(theta[-1])
+        z = _matvec_f64(x_tr, w) + b
+        loss = float(np.mean(np.logaddexp(0.0, z) - y_tr * z)) + 0.5 * l2_f * float(np.dot(w, w))
+        diff = (expit(z) - y_tr) / n_tr
+        gw = _rmatvec_f64(x_tr, diff) + l2_f * w
+        gb = float(np.sum(diff))
+        grad = np.empty_like(theta)
+        grad[:-1] = gw
+        grad[-1] = gb
+        return loss, grad
+
+    res = minimize(_obj_grad, theta_init, method="L-BFGS-B", jac=True, options={"maxiter": 200})
+    return np.asarray(res.x, dtype=np.float64) if np.all(np.isfinite(res.x)) else theta_init
+
+
+def _solve_l2_motor_surv_lbfgs(
+    b_tr: NDArray[np.float32] | NDArray[np.float64],  # [N, K, D-1]
+    expo_tr: NDArray[np.float64],  # [N, K]
+    ev_ind_tr: NDArray[np.float64],  # [N, K] in {0, 1}
+    l2: float,
+    theta_init: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Exact float64 FEMR base-2 low-rank survival probe solver via L-BFGS-B."""
+    n_tr, k_bins, d_m1 = b_tr.shape
+    b_2d = b_tr.reshape(n_tr * k_bins, d_m1)
+    inv_n = 1.0 / float(max(1, n_tr))
+    ln2 = math.log(2.0)
+    l2_f = float(l2)
+
+    def _obj_grad(theta: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+        w = theta[:-1]
+        bias = float(theta[-1])
+        raw = _matvec_f64(b_2d, w).reshape(n_tr, k_bins) + bias
+        in_c = (raw > -30.0) & (raw < 10.0)
+        eta = np.clip(raw, -30.0, 10.0)
+        h2 = np.exp2(eta)
+        loss = float(np.sum(expo_tr * h2 - ln2 * ev_ind_tr * eta)) * inv_n + 0.5 * l2_f * float(
+            np.dot(w, w)
+        )
+        d_eta = np.where(in_c, (ln2 * inv_n) * (expo_tr * h2 - ev_ind_tr), 0.0)
+        gw = _rmatvec_f64(b_2d, d_eta.reshape(-1)) + l2_f * w
+        gb = float(np.sum(d_eta))
+        grad = np.empty_like(theta)
+        grad[:-1] = gw
+        grad[-1] = gb
+        return loss, grad
+
+    res = minimize(_obj_grad, theta_init, method="L-BFGS-B", jac=True, options={"maxiter": 200})
+    return np.asarray(res.x, dtype=np.float64) if np.all(np.isfinite(res.x)) else theta_init
+
+
+def _solve_l2_pe_linear_surv_lbfgs(
+    x_tr: NDArray[np.float32] | NDArray[np.float64],  # [N, H]
+    expo_tr: NDArray[np.float64],  # [N, K]
+    ev_ind_tr: NDArray[np.float64],  # [N, K] in {0, 1}
+    l2: float,
+    theta_init: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Exact float64 L2-regularized proportional-hazards PE linear probe solver via L-BFGS-B."""
+    n_tr, h_dim = x_tr.shape
+    inv_n = 1.0 / float(max(1, n_tr))
+    l2_f = float(l2)
+
+    def _obj_grad(theta: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+        w = theta[:h_dim]
+        alpha = theta[h_dim:]
+        lin = _matvec_f64(x_tr, w)
+        raw = lin[:, None] + alpha[None, :]
+        in_c = (raw > -25.0) & (raw < 5.0)
+        eta = np.clip(raw, -25.0, 5.0)
+        r = expo_tr * np.exp(eta)
+        loss = float(np.sum(r - ev_ind_tr * eta)) * inv_n + 0.5 * l2_f * float(np.dot(w, w))
+        diff = np.where(in_c, (r - ev_ind_tr) * inv_n, 0.0)
+        gw = _rmatvec_f64(x_tr, diff.sum(axis=1)) + l2_f * w
+        ga = diff.sum(axis=0)
+        grad = np.empty_like(theta)
+        grad[:h_dim] = gw
+        grad[h_dim:] = ga
+        return loss, grad
+
+    res = minimize(_obj_grad, theta_init, method="L-BFGS-B", jac=True, options={"maxiter": 200})
+    return np.asarray(res.x, dtype=np.float64) if np.all(np.isfinite(res.x)) else theta_init
+
+
+def _fit_canonical_linear_probe(
+    clf: DownstreamClassifier,
+    ds: dict[SplitName, DownstreamViewDataset],
+    cohort: TaskCohort,
+    *,
+    eval_pack: int,
+    device: torch.device,
+    num_workers: int,
+    tu_batches_cache: list[PackedBatch] | None,
+    prior_logit: float,
+    surv_tr_np: tuple[NDArray[np.float64], NDArray[np.int64], NDArray[np.int8]] | None,
+    surv_tu_np: tuple[NDArray[np.float64], NDArray[np.int64], NDArray[np.int8]] | None,
+    init_log_haz: NDArray[np.float64] | None,
+    eval_tuning_nll: Any,  # noqa: ANN401
+    l2_grid: Sequence[float] = _FEMR_L2_GRID,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float, dict[str, Any]]:
+    """Run 1-pass frozen feature extraction + exact FEMR 20-point L2-swept linear/survival probe."""
+    f_tr = _extract_frozen_last_features(
+        clf, ds["train"], pack_tokens=eval_pack, device=device, num_workers=num_workers
+    )
+    f_tu = _extract_frozen_last_features(
+        clf,
+        ds["tuning"],
+        pack_tokens=eval_pack,
+        device=device,
+        num_workers=num_workers,
+        cached_batches=tu_batches_cache,
+    )
+    f_ho = _extract_frozen_last_features(
+        clf, ds["held_out"], pack_tokens=eval_pack, device=device, num_workers=num_workers
+    )
+
+    f_tr_num = _maybe_upcast_f64(f_tr)
+    if clf.task_type == "binary":
+        assert clf.canon_lin is not None
+        y_tr = cohort["train"].labels.astype(np.float64)
+        h_dim = f_tr.shape[1]
+        theta = np.zeros(h_dim + 1, dtype=np.float64)
+        theta[-1] = float(prior_logit)
+        single_class = y_tr.size == 0 or float(np.min(y_tr)) == float(np.max(y_tr))
+        best_theta = theta.copy()
+        best_l2 = 0.0
+        best_nll = float("inf")
+        best_temp = 1.0
+        best_p_tu: NDArray[np.float64] | None = None
+        grid_use = (0.0,) if single_class else tuple(l2_grid)
+        for l2 in grid_use:
+            if not single_class:
+                theta = _solve_l2_logistic_lbfgs(f_tr_num, y_tr, float(l2), theta)
+            z_tu = _matvec_f64(f_tu, theta[:-1]) + theta[-1]
+            p_tu_raw = expit(z_tu)
+            tu_nll, tu_temp, p_tu_sel, _ = eval_tuning_nll(p_tu_raw)
+            if math.isfinite(tu_nll) and (best_p_tu is None or tu_nll < best_nll - 1e-7):
+                best_nll = tu_nll
+                best_temp = tu_temp
+                best_p_tu = p_tu_sel
+                best_theta = theta.copy()
+                best_l2 = float(l2)
+        assert best_p_tu is not None
+        with torch.no_grad():
+            clf.canon_lin.weight.copy_(
+                torch.as_tensor(best_theta[:-1], dtype=torch.float32, device=device).view(1, h_dim)
+            )
+            clf.canon_lin.bias.copy_(
+                torch.as_tensor([best_theta[-1]], dtype=torch.float32, device=device)
+            )
+        z_ho = _matvec_f64(f_ho, best_theta[:-1]) + best_theta[-1]
+        p_ho = expit(z_ho)
+        return (
+            best_p_tu,
+            p_ho,
+            best_nll,
+            best_temp,
+            {
+                "best_l2": best_l2,
+                "l2_grid_size": len(grid_use),
+                "motor_native_final_layer": False,
+            },
+        )
+
+    assert surv_tr_np is not None and surv_tu_np is not None
+    e_tr, b_tr_idx, c_tr = surv_tr_np
+    e_tu, b_tu_idx, c_tu = surv_tu_np
+    n_tr, k_bins = e_tr.shape
+    n_tu = e_tu.shape[0]
+    n_ho = f_ho.shape[0]
+    ln2 = math.log(2.0)
+
+    def _ev_matrix(
+        n_rows: int, b_idx: NDArray[np.int64], c_arr: NDArray[np.int8], cause: int
+    ) -> NDArray[np.float64]:
+        mat = np.zeros((n_rows, k_bins), dtype=np.float64)
+        mask = (c_arr == cause) & (b_idx >= 0) & (b_idx < k_bins)
+        if np.any(mask):
+            rows = np.flatnonzero(mask)
+            mat[rows, b_idx[rows]] = 1.0
+        return mat
+
+    lh_tu_out = np.zeros((n_tu, 2, k_bins), dtype=np.float64)
+    lh_ho_out = np.zeros((n_ho, 2, k_bins), dtype=np.float64)
+    best_l2_by_cause: list[float] = [0.0, 0.0]
+
+    if clf.motor_canon_surv is not None:
+        d_m1 = f_tr.shape[2]
+        f_tu_2d = f_tu.reshape(n_tu * k_bins, d_m1)
+        f_ho_2d = f_ho.reshape(n_ho * k_bins, d_m1)
+        for c_idx, cause in enumerate((1, 2)):
+            i_tr = _ev_matrix(n_tr, b_tr_idx, c_tr, cause)
+            i_tu = _ev_matrix(n_tu, b_tu_idx, c_tu, cause)
+            tot_ev = float(i_tr.sum())
+            tot_exp = max(1.0, float(e_tr.sum()))
+            b0 = math.log2(max(1e-7, (tot_ev + 1e-3) / tot_exp))
+            theta = np.zeros(d_m1 + 1, dtype=np.float64)
+            theta[-1] = b0
+            if tot_ev <= 0.0:
+                best_theta = theta
+                best_l2_by_cause[c_idx] = 0.0
+            else:
+                best_theta = theta.copy()
+                best_c_nll = float("inf")
+                for l2 in l2_grid:
+                    theta = _solve_l2_motor_surv_lbfgs(f_tr_num, e_tr, i_tr, float(l2), theta)
+                    raw_tu = _matvec_f64(f_tu_2d, theta[:-1]).reshape(n_tu, k_bins) + theta[-1]
+                    eta_tu = np.clip(raw_tu, -30.0, 10.0)
+                    c_nll = float(np.sum(e_tu * np.exp2(eta_tu) - ln2 * i_tu * eta_tu)) / float(
+                        max(1, n_tu)
+                    )
+                    if math.isfinite(c_nll) and c_nll < best_c_nll - 1e-7:
+                        best_c_nll = c_nll
+                        best_theta = theta.copy()
+                        best_l2_by_cause[c_idx] = float(l2)
+            with torch.no_grad():
+                clf.motor_canon_surv.cause_weight[c_idx].copy_(
+                    torch.as_tensor(best_theta[:-1], dtype=torch.float32, device=device)
+                )
+                clf.motor_canon_surv.cause_bias[c_idx, 0].fill_(float(best_theta[-1]))
+            log2_tu = _matvec_f64(f_tu_2d, best_theta[:-1]).reshape(n_tu, k_bins) + best_theta[-1]
+            log2_ho = _matvec_f64(f_ho_2d, best_theta[:-1]).reshape(n_ho, k_bins) + best_theta[-1]
+            lh_tu_out[:, c_idx, :] = np.clip(ln2 * log2_tu, -25.0, 5.0)
+            lh_ho_out[:, c_idx, :] = np.clip(ln2 * log2_ho, -25.0, 5.0)
+        used_motor_final = True
+    else:
+        assert clf.canon_lin is not None
+        h_dim = f_tr.shape[1]
+        for c_idx, cause in enumerate((1, 2)):
+            i_tr = _ev_matrix(n_tr, b_tr_idx, c_tr, cause)
+            i_tu = _ev_matrix(n_tu, b_tu_idx, c_tu, cause)
+            theta = np.zeros(h_dim + k_bins, dtype=np.float64)
+            if init_log_haz is not None:
+                theta[h_dim:] = init_log_haz[c_idx]
+            else:
+                theta[h_dim:] = -8.0
+            if float(i_tr.sum()) <= 0.0:
+                best_theta = theta
+                best_l2_by_cause[c_idx] = 0.0
+            else:
+                best_theta = theta.copy()
+                best_c_nll = float("inf")
+                for l2 in l2_grid:
+                    theta = _solve_l2_pe_linear_surv_lbfgs(f_tr_num, e_tr, i_tr, float(l2), theta)
+                    lin_tu = _matvec_f64(f_tu, theta[:h_dim])
+                    eta_tu = np.clip(lin_tu[:, None] + theta[h_dim:][None, :], -25.0, 5.0)
+                    c_nll = float(np.sum(e_tu * np.exp(eta_tu) - i_tu * eta_tu)) / float(
+                        max(1, n_tu)
+                    )
+                    if math.isfinite(c_nll) and c_nll < best_c_nll - 1e-7:
+                        best_c_nll = c_nll
+                        best_theta = theta.copy()
+                        best_l2_by_cause[c_idx] = float(l2)
+            with torch.no_grad():
+                clf.canon_lin.weight[c_idx].copy_(
+                    torch.as_tensor(best_theta[:h_dim], dtype=torch.float32, device=device)
+                )
+                clf.canon_lin.bias[c_idx].copy_(
+                    torch.as_tensor(best_theta[h_dim:], dtype=torch.float32, device=device)
+                )
+            lin_tu_b = _matvec_f64(f_tu, best_theta[:h_dim])
+            lin_ho_b = _matvec_f64(f_ho, best_theta[:h_dim])
+            lh_tu_out[:, c_idx, :] = np.clip(
+                lin_tu_b[:, None] + best_theta[h_dim:][None, :], -25.0, 5.0
+            )
+            lh_ho_out[:, c_idx, :] = np.clip(
+                lin_ho_b[:, None] + best_theta[h_dim:][None, :], -25.0, 5.0
+            )
+        used_motor_final = False
+
+    tu_nll, tu_temp, lh_tu_sel, _ = eval_tuning_nll(lh_tu_out)
+    return (
+        lh_tu_sel,
+        lh_ho_out,
+        tu_nll,
+        tu_temp,
+        {
+            "best_l2_c1": best_l2_by_cause[0],
+            "best_l2_c2": best_l2_by_cause[1],
+            "l2_grid_size": len(l2_grid),
+            "motor_native_final_layer": used_motor_final,
+        },
+    )
+
+
 def run_adapt(
     ckpt_dir: Path | str,
     stores: dict[SplitName, TimelineStore],
@@ -986,7 +1412,7 @@ def run_adapt(
     if ckpt_sha is None:
         ckpt_sha = checkpoint_weights_sha256(ckpt_dir)
 
-    # Automatic cross-site vocabulary alignment when site store vocab differs from checkpoint
+    # Automatic cross-site vocabulary alignment + ontology ancestor recovery when vocab differs
     code_remap: NDArray[np.int32] | None = None
     tr_vocab = stores["train"].vocab_df
     if ckpt_vocab is not None and tr_vocab is not None:
@@ -995,7 +1421,10 @@ def run_adapt(
             and "canonical_key" in tr_vocab.columns
             and ckpt_vocab["canonical_key"].to_list() != tr_vocab["canonical_key"].to_list()
         ):
-            code_remap = VocabAligner.align(tr_vocab, ckpt_vocab).site_to_ckpt
+            aligner = VocabAligner.align(tr_vocab, ckpt_vocab)
+            if stores["train"].has_ontology:
+                aligner = aligner.recover_with_ontology(stores["train"], ckpt_vocab=ckpt_vocab)
+            code_remap = aligner.site_to_ckpt
 
     max_len = min(spec.max_seq_len, model.spec.max_position_embeddings)
     min_pack = ((max_len + 256 + 127) // 128) * 128
@@ -1091,6 +1520,7 @@ def run_adapt(
             ckpt_vocab=ckpt_vocab,
             code_remap=code_remap,
             death_ids=death_ids,
+            surv_spec=surv_spec,
         )
         death_set = set(death_ids)
         # Use competing-death CIF on competing-risk tasks unless the target itself is death
@@ -1198,27 +1628,55 @@ def run_adapt(
             )
         }
 
+    readout_kind = (
+        spec.readout
+        if (spec.mode == "linear_probe" and spec.readout in ("linear", "canonical_linear"))
+        else ("linear" if spec.mode == "linear_probe" else spec.readout)
+    )
+
     # Precompute competing-risk exposures when task_type == "competing_risk"
     surv_edges: NDArray[np.float64] | None = None
+    surv_tr_np: tuple[NDArray[np.float64], NDArray[np.int64], NDArray[np.int8]] | None = None
     surv_tr_t: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     surv_tu_np: tuple[NDArray[np.float64], NDArray[np.int64], NDArray[np.int8]] | None = None
     init_log_haz: NDArray[np.float64] | None = None
     cause1_weight = 1.0
+    n_surv_bins_eff = int(spec.n_surv_bins)
     if spec.task_type == "competing_risk":
-        tr_et = cohort["train"].event_time_days
-        tr_ev = cohort["train"].event_type
-        ev_times_q = tr_et[tr_ev == 1]
-        if ev_times_q.size < spec.n_surv_bins:
-            ev_times_q = tr_et[tr_ev > 0]
-        surv_edges = make_interval_edges(
-            spec.tar_days,
-            n_bins=spec.n_surv_bins,
-            spacing=spec.surv_edge_spacing,
-            event_times=ev_times_q if spec.surv_edge_spacing == "quantile" else None,
-        )
+        if (
+            readout_kind == "canonical_linear"
+            and isinstance(model, MotorFoundationModel)
+            and model.surv_head is not None
+        ):
+            # Reuse MOTOR's exact pretraining time-bin grid truncated cleanly at tar_days
+            # so MotorCanonicalSurvHead aligns 1:1 with pretrained MotorSurvivalHead.final_layer.
+            m_edges = model.surv_head.edges.detach().cpu().numpy().astype(np.float64)
+            pre_cuts = [
+                float(e)
+                for e in m_edges[:-1]
+                if math.isfinite(float(e)) and float(e) < float(spec.tar_days) - 1e-9
+            ]
+            if not pre_cuts or pre_cuts[0] != 0.0:
+                pre_cuts = [0.0] + [c for c in pre_cuts if c > 0.0]
+            surv_edges = np.asarray([*pre_cuts, float(spec.tar_days)], dtype=np.float64)
+            n_surv_bins_eff = int(surv_edges.size - 1)
+        else:
+            tr_et = cohort["train"].event_time_days
+            tr_ev = cohort["train"].event_type
+            ev_times_q = tr_et[tr_ev == 1]
+            if ev_times_q.size < spec.n_surv_bins:
+                ev_times_q = tr_et[tr_ev > 0]
+            surv_edges = make_interval_edges(
+                spec.tar_days,
+                n_bins=spec.n_surv_bins,
+                spacing=spec.surv_edge_spacing,
+                event_times=ev_times_q if spec.surv_edge_spacing == "quantile" else None,
+            )
+            n_surv_bins_eff = int(surv_edges.size - 1)
         e_tr, b_tr, c_tr = compute_exposures(
             cohort["train"].event_time_days, cohort["train"].event_type, surv_edges
         )
+        surv_tr_np = (e_tr, b_tr, c_tr)
         init_log_haz = marginal_log_hazards(e_tr, b_tr, c_tr)
         if spec.cause1_balance:
             n_c1 = int((c_tr == 1).sum())
@@ -1235,7 +1693,6 @@ def run_adapt(
 
     prior_p = float(np.clip(cohort["train"].labels.mean(), 1e-5, 1.0 - 1e-5))
     prior_logit = math.log(prior_p / (1.0 - prior_p))
-    readout_kind = "linear" if spec.mode == "linear_probe" else spec.readout
     clf = DownstreamClassifier(
         model,
         task_type=spec.task_type,
@@ -1245,7 +1702,7 @@ def run_adapt(
         attn_dropout=spec.attn_dropout,
         ep_use_x0=spec.ep_use_x0,
         prior_logit=prior_logit,
-        n_surv_bins=spec.n_surv_bins,
+        n_surv_bins=n_surv_bins_eff,
         init_log_haz=init_log_haz,
         readout=readout_kind,
         warmstart_ep=spec.warmstart_ep,
@@ -1305,9 +1762,7 @@ def run_adapt(
         nll_raw, c1_raw, _ = pe_competing_risk_nll_numpy(preds_tu, *surv_tu_np)
         has_c1_tu = bool(np.any(surv_tu_np[2] == 1))
         if spec.calibrated_early_stop:
-            alpha_c1, _d1, _d2, lh_cal = fit_hazard_temperature_and_baseline(
-                preds_tu, *surv_tu_np
-            )
+            alpha_c1, _d1, _d2, lh_cal = fit_hazard_temperature_and_baseline(preds_tu, *surv_tu_np)
             nll_cal, c1_cal, _ = pe_competing_risk_nll_numpy(lh_cal, *surv_tu_np)
             # Select on Cause-1 PE-NLL whenever Cause-1 events exist so frequent competing
             # mortality cannot dominate early stopping on rare clinical endpoints.
@@ -1343,7 +1798,7 @@ def run_adapt(
         return sel, tu_alpha, preds_tu, tu_log
 
     results: dict[str, Any] = {}
-    probe_key = "linear_probe" if spec.mode == "linear_probe" else "ep_probe"
+    probe_key = "linear_probe" if readout_kind in ("linear", "canonical_linear") else "ep_probe"
     ep_dir = od / probe_key
     head_mods = clf.probe_head_modules()
     warm_tu_nll = float("inf")
@@ -1359,7 +1814,7 @@ def run_adapt(
         "cause1_balance": bool(spec.cause1_balance),
         "recalibrate_baseline_hazard": bool(spec.recalibrate_baseline_hazard),
         "tar_days": float(spec.tar_days),
-        "n_surv_bins": int(spec.n_surv_bins),
+        "n_surv_bins": int(clf.n_surv_bins),
         "surv_edge_spacing": str(spec.surv_edge_spacing),
         "horizons_days": [float(h) for h in spec.horizons_days],
         "n_queries": int(spec.n_queries),
@@ -1445,6 +1900,88 @@ def run_adapt(
                         horizons=spec.horizons_days,
                         apply_recalibration=spec.recalibrate_baseline_hazard,
                     )
+    elif (
+        spec.mode in ("ep_probe", "linear_probe", "both", "ft")
+        and readout_kind == "canonical_linear"
+    ):
+        ta0 = time.perf_counter()
+        for p in clf.model.parameters():
+            p.requires_grad = False
+        if clf.motor_canon_surv is not None:
+            for p in clf.motor_canon_surv.final_layer.parameters():
+                p.requires_grad = False
+            fitted_head_params = [
+                clf.motor_canon_surv.cause_weight,
+                clf.motor_canon_surv.cause_bias,
+            ]
+            final_layer_n_params = int(
+                sum(p.numel() for p in clf.motor_canon_surv.final_layer.parameters())
+            )
+        else:
+            fitted_head_params = [p for m in head_mods for p in m.parameters()]
+            final_layer_n_params = 0
+        best_ap_preds_tu, preds_ho_ap, best_ap_nll, best_ap_temp, canon_extra = (
+            _fit_canonical_linear_probe(
+                clf,
+                ds,
+                cohort,
+                eval_pack=eval_pack,
+                device=dev,
+                num_workers=spec.num_workers,
+                tu_batches_cache=tu_batches_cache,
+                prior_logit=prior_logit,
+                surv_tr_np=surv_tr_np,
+                surv_tu_np=surv_tu_np,
+                init_log_haz=init_log_haz,
+                eval_tuning_nll=eval_tuning_nll,
+            )
+        )
+        warm_preds_tu = best_ap_preds_tu
+        warm_tu_nll = best_ap_nll
+        warm_temp = best_ap_temp
+        save_adapter_state(
+            head_mods,
+            ep_dir,
+            meta={**cache_fingerprint, "best_epoch": 1.0, "steps_run": len(_FEMR_L2_GRID)},
+        )
+        if spec.task_type == "binary" and spec.calibrated_early_stop:
+            preds_ho_ap = apply_temperature_probs(preds_ho_ap, best_ap_temp)
+        extra_ap = {
+            "readout": readout_kind,
+            "best_epoch": 1.0,
+            "steps_run": len(_FEMR_L2_GRID),
+            "head_params": int(sum(p.numel() for p in fitted_head_params)),
+            "final_layer_params": final_layer_n_params,
+            "calibrated_early_stop": bool(spec.calibrated_early_stop),
+            "temp_cal": float(best_ap_temp),
+            "seconds": round(time.perf_counter() - ta0, 2),
+            **canon_extra,
+        }
+        if spec.task_type == "binary":
+            ep_summary = evaluate_and_save_binary(
+                out_dir=ep_dir,
+                tu_cohort=cohort["tuning"],
+                p_tu=best_ap_preds_tu,
+                ho_cohort=cohort["held_out"],
+                p_ho=preds_ho_ap,
+                extra=extra_ap,
+                reference_preds=reference_preds,
+            )
+        else:
+            assert surv_edges is not None
+            ep_summary = evaluate_and_save_competing_risk(
+                out_dir=ep_dir,
+                tu_cohort=cohort["tuning"],
+                lh_tu=best_ap_preds_tu,
+                ho_cohort=cohort["held_out"],
+                lh_ho=preds_ho_ap,
+                edges=surv_edges,
+                horizons=spec.horizons_days,
+                apply_recalibration=spec.recalibrate_baseline_hazard,
+                extra=extra_ap,
+            )
+        if spec.mode in ("ep_probe", "linear_probe", "both"):
+            results[probe_key] = ep_summary
     elif spec.mode in ("ep_probe", "linear_probe", "both", "ft"):
         ta0 = time.perf_counter()
         for p in clf.model.parameters():
@@ -1786,8 +2323,7 @@ def run_adapt(
                     if spec.probe_evals_per_epoch > 1 and ap_opt_total >= 200:
                         k_ev_p = int(spec.probe_evals_per_epoch)
                         ap_eval_pts = {
-                            max(1, round(k * ap_opt_total / k_ev_p))
-                            for k in range(1, k_ev_p + 1)
+                            max(1, round(k * ap_opt_total / k_ev_p)) for k in range(1, k_ev_p + 1)
                         }
                     else:
                         ap_eval_pts = {ap_opt_total}
@@ -1890,9 +2426,7 @@ def run_adapt(
                     ) or (
                         ap_eval_every == 0
                         and (
-                            ap_opt_step in ap_eval_pts
-                            or ap_step >= ap_tot
-                            or is_last_batch_of_run
+                            ap_opt_step in ap_eval_pts or ap_step >= ap_tot or is_last_batch_of_run
                         )
                     )
                     if do_eval:
@@ -2063,11 +2597,17 @@ def run_adapt(
         if use_l2_sp:
             bb_anchor: dict[int, torch.Tensor] = {}
             for name, p in clf.model.named_parameters():
-                is_emb = "code_emb" in name or "tail_emb" in name
+                is_emb = "code_emb" in name or "tail_emb" in name or "num_decile" in name
                 is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
                 is_scale = "x0_res_scale" in name or "x0_in_scale" in name
                 if p.requires_grad and p.ndim >= 2 and not is_emb and not is_bias and not is_scale:
                     bb_anchor[id(p)] = p.detach().clone()
+            if (
+                clf.motor_canon_surv is not None
+                and clf.motor_canon_surv.final_layer.weight.requires_grad
+            ):
+                fl_w = clf.motor_canon_surv.final_layer.weight
+                bb_anchor[id(fl_w)] = fl_w.detach().clone()
             for pg in opt.param_groups:
                 ps = [p for p in pg["params"] if id(p) in bb_anchor]
                 if ps:

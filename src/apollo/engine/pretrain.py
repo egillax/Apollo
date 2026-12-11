@@ -35,7 +35,9 @@ from apollo.modeling.packing import PackedBatchSampler, collate_packed
 from apollo.modeling.registry import FoundationModel, build_model
 from apollo.modeling.views import (
     ContinuousPretrainDataset,
+    MotorPretrainDataset,
     build_pretrain_dataset,
+    estimate_motor_time_bins,
     estimate_null_survival_stats,
     estimate_tail_survival_stats,
 )
@@ -58,14 +60,30 @@ def _all_params_cuda(groups: list[dict[str, Any]]) -> bool:
     return bool(params) and all(p.is_cuda for p in params)
 
 
-def _build_adamw(model: torch.nn.Module, *, lr: float, weight_decay: float) -> torch.optim.AdamW:
+def _count_non_embedding_params(model: torch.nn.Module) -> int:
+    """Count parameters excluding vocabulary lookup embedding tables (for fair model comparison)."""
+    tot = 0
+    seen: set[int] = set()
+    for name, p in model.named_parameters():
+        if id(p) in seen:
+            continue
+        seen.add(id(p))
+        if "code_emb" in name or "tail_emb" in name or "num_decile" in name:
+            continue
+        tot += int(p.numel())
+    return tot
+
+
+def _build_adamw(
+    model: torch.nn.Module, *, lr: float, weight_decay: float, beta2: float = 0.95
+) -> torch.optim.AdamW:
     dec, nodec = [], []
     seen: set[int] = set()
     for name, p in model.named_parameters():
         if not p.requires_grad or id(p) in seen:
             continue
         seen.add(id(p))
-        is_embedding_table = "code_emb" in name or "tail_emb" in name
+        is_embedding_table = "code_emb" in name or "tail_emb" in name or "num_decile" in name
         is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
         is_scale = "x0_res_scale" in name or "x0_in_scale" in name
         if (
@@ -82,7 +100,9 @@ def _build_adamw(model: torch.nn.Module, *, lr: float, weight_decay: float) -> t
         {"params": dec, "lr": lr, "weight_decay": weight_decay},
         {"params": nodec, "lr": lr, "weight_decay": 0.0},
     ]
-    return torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8, fused=_all_params_cuda(groups))
+    return torch.optim.AdamW(
+        groups, betas=(0.9, float(beta2)), eps=1e-8, fused=_all_params_cuda(groups)
+    )
 
 
 def _find_non_finite_grad_names(model: torch.nn.Module, *, limit: int = 6) -> list[str]:
@@ -108,6 +128,8 @@ def _evaluate_val(
     model.eval()
     sums = {"loss_total": 0.0, "loss_code": 0.0, "loss_val": 0.0, "loss_dt": 0.0, "loss_surv": 0.0}
     n_tok = 0.0
+    n_anc = 0.0
+    is_motor_val = model.spec.recipe_name == "motor"
     for b_i, batch in enumerate(val_loader):
         if b_i >= max_batches:
             break
@@ -117,13 +139,43 @@ def _evaluate_val(
         ):
             _, m = model.pretrain_loss(bg, surv_weight=surv_weight)
         nt = float(m["n_tok"])
-        if nt <= 0.0:
+        na = float(m.get("n_surv_anc", 0.0))
+        if nt <= 0.0 and na <= 0.0:
             continue
-        for k in sums:
-            sums[k] += float(m[k]) * nt
-        n_tok += nt
+        if is_motor_val:
+            # Weight pure-survival MOTOR validation loss strictly by survival anchor count S
+            # (matching FEMR scripts.py:368-369; 0-anchor batches do not dilute val_loss_surv).
+            if na > 0.0:
+                sums["loss_total"] += float(m["loss_total"]) * na
+                sums["loss_surv"] += float(m["loss_surv"]) * na
+                n_anc += na
+            n_tok += nt
+        else:
+            if nt <= 0.0:
+                continue
+            for k in sums:
+                sums[k] += float(m[k]) * nt
+            n_tok += nt
 
     tot_tok = all_reduce_scalar(n_tok, ctx, average=False)
+    tot_anc = all_reduce_scalar(n_anc, ctx, average=False)
+    if is_motor_val:
+        if tot_anc <= 0.0:
+            out = {f"val_{k}": float("nan") for k in sums}
+            out["val_ppl_code"] = float("nan")
+            model.train()
+            return out
+        val_s = all_reduce_scalar(sums["loss_surv"], ctx, average=False) / tot_anc
+        out = {
+            "val_loss_total": val_s,
+            "val_loss_code": 0.0,
+            "val_loss_val": 0.0,
+            "val_loss_dt": 0.0,
+            "val_loss_surv": val_s,
+            "val_ppl_code": float("nan"),
+        }
+        model.train()
+        return out
     if tot_tok <= 0.0:
         out = {f"val_{k}": float("nan") for k in sums}
         out["val_ppl_code"] = float("nan")
@@ -197,13 +249,42 @@ def run_pretrain(
             model_spec.base_vocab_size if model_spec.base_vocab_size > 0 else tr_store.vocab_size
         )
         eff_max_pos = max(model_spec.max_position_embeddings, pretrain_spec.max_seq_len)
+        is_motor_recipe = model_spec.recipe_name == "motor"
+        pack_tokens = max(
+            pretrain_spec.pack_tokens, ((pretrain_spec.max_seq_len + 127) // 128) * 128
+        )
+        eff_lr = (
+            float(pretrain_spec.lr)
+            if pretrain_spec.lr is not None
+            else (1e-4 if is_motor_recipe else 4e-4)
+        )
+        eff_wd = (
+            float(pretrain_spec.weight_decay)
+            if pretrain_spec.weight_decay is not None
+            else (0.01 if is_motor_recipe else 0.1)
+        )
+        eff_beta2 = (
+            float(pretrain_spec.adam_beta2)
+            if pretrain_spec.adam_beta2 is not None
+            else (0.999 if is_motor_recipe else 0.95)
+        )
+        eff_surv_code_targets = (
+            int(pretrain_spec.surv_code_targets)
+            if pretrain_spec.surv_code_targets is not None
+            else (8192 if is_motor_recipe else 512)
+        )
+        eff_surv_max_anchors = (
+            int(pretrain_spec.surv_max_anchors_pack)
+            if pretrain_spec.surv_max_anchors_pack is not None
+            else (max(4096, pack_tokens // 4) if is_motor_recipe else 1536)
+        )
 
         # Compute survival target spec & null stats once on rank 0, then broadcast across DDP ranks
         surv_spec: SurvivalTargetSpec | None = None
         null_stats: dict[str, Any] | None = None
         tail_stats: dict[str, Any] | None = None
         if model_spec.use_survival_head:
-            is_motor = model_spec.recipe_name == "motor"
+            is_motor = is_motor_recipe
             n_lab = 0 if is_motor else pretrain_spec.surv_lab_targets
             use_v3_surv = (not is_motor) and bool(model_spec.use_obj_num_v3)
             use_q_surv = (not is_motor) and bool(model_spec.use_query_surv)
@@ -212,20 +293,46 @@ def run_pretrain(
                 if is_motor
                 else bool(model_spec.surv_rollup_ontology)
             )
+            if is_motor and rollup_ont and not tr_store.has_ontology and dctx.is_main:
+                print(
+                    "[pretrain WARN] MOTOR hierarchical mode enabled, but store has no "
+                    "ontology.npz (hierarchical embeddings and ancestor rollup are inactive).",
+                    flush=True,
+                )
             if dctx.is_main:
+                motor_max_anc = max(256, pretrain_spec.max_seq_len // 4)
                 surv_spec = build_survival_target_spec(
                     tr_store,
-                    n_code_targets=pretrain_spec.surv_code_targets,
+                    n_code_targets=eff_surv_code_targets,
                     n_lab_targets=n_lab,
                     edges_days=model_spec.surv_edges_days,
-                    include_numeric_in_codes=is_motor,
+                    max_anchors_per_doc=motor_max_anc if is_motor else 32,
+                    include_numeric_in_codes=False,
                     rollup_ontology=rollup_ont,
                     low_q_thresh=0.20 if use_v3_surv else 0.10,
                     high_q_thresh=0.80 if use_v3_surv else 0.90,
                     val_quintiles=bool(use_q_surv and model_spec.surv_val_quintiles),
                     sample_gap=bool(use_q_surv and model_spec.surv_sample_gap),
                     open_vocab_tail=bool(use_q_surv and model_spec.surv_open_vocab),
+                    selection="femr_entropy" if is_motor else "freq",
+                    include_abstract_ancestors=bool(is_motor and rollup_ont),
+                    min_anchor_gap_sec=86400 if is_motor else 0,
+                    min_anchor_age_sec=2 * 86400 if is_motor else 0,
+                    daily_anchors=bool(is_motor),
+                    exclude_numeric_targets=bool(is_motor),
+                    half_open_bins=bool(is_motor),
                 )
+                if is_motor and model_spec.motor_data_driven_bins and surv_spec.n_targets > 0:
+                    motor_edges = estimate_motor_time_bins(
+                        tr_store,
+                        surv_spec,
+                        n_bins=model_spec.surv_n_bins,
+                        max_seq_len=pretrain_spec.max_seq_len,
+                        seed=pretrain_spec.seed + 53,
+                        rollup_ancestors=rollup_ont,
+                        dedup_same_day=True,
+                    )
+                    surv_spec = replace(surv_spec, edges_days=motor_edges)
                 if surv_spec.n_targets > 0:
                     null_stats = estimate_null_survival_stats(
                         tr_store,
@@ -235,7 +342,9 @@ def run_pretrain(
                         tempered=eff_tempered,
                         rollup_ancestors=rollup_ont,
                         death_weight_share=0.08 if use_v3_surv else 0.0,
-                        log_haz_min=-25.0 if use_v3_surv else -15.0,
+                        log_haz_min=-25.0 if (use_v3_surv or is_motor) else -15.0,
+                        dedup_same_day=bool(is_motor),
+                        half_open_bins=bool(is_motor),
                     )
                     if use_q_surv and model_spec.surv_open_vocab:
                         tail_stats = estimate_tail_survival_stats(
@@ -260,6 +369,9 @@ def run_pretrain(
                     )
                     null_stats = payload[1]
                     tail_stats = payload[2]
+            eff_edges = (
+                surv_spec.edges_days if surv_spec is not None else model_spec.surv_edges_days
+            )
             eff_spec = replace(
                 model_spec,
                 vocab_size=eff_vocab,
@@ -269,6 +381,8 @@ def run_pretrain(
                 ),
                 max_position_embeddings=eff_max_pos,
                 surv_n_targets=surv_spec.n_targets if surv_spec is not None else 0,
+                surv_n_bins=len(eff_edges) - 1,
+                surv_edges_days=eff_edges,
                 surv_tempered=eff_tempered,
                 compile_flex=eff_compile,
             )
@@ -346,9 +460,6 @@ def run_pretrain(
             delphi_poisson_no_event=False,
         )
 
-        pack_tokens = max(
-            pretrain_spec.pack_tokens, ((pretrain_spec.max_seq_len + 127) // 128) * 128
-        )
         tr_sampler = PackedBatchSampler(
             tr_ds.exact_lens,
             pack_tokens=pack_tokens,
@@ -375,7 +486,7 @@ def run_pretrain(
             collate_packed,
             fixed_total_len=pack_tokens,
             strict_no_drop=True,
-            surv_max_anchors_pack=pretrain_spec.surv_max_anchors_pack,
+            surv_max_anchors_pack=eff_surv_max_anchors,
             eq_max_queries_pack=eff_spec.every_query_n_queries_per_pack,
         )
         val_loader = DataLoader(
@@ -386,7 +497,7 @@ def run_pretrain(
             collate_fn=collate_fn,
         )
 
-        opt = _build_adamw(base_model, lr=pretrain_spec.lr, weight_decay=pretrain_spec.weight_decay)
+        opt = _build_adamw(base_model, lr=eff_lr, weight_decay=eff_wd, beta2=eff_beta2)
         est_steps = max(
             1, math.ceil(pretrain_spec.target_tokens / max(1, pack_tokens * dctx.world_size))
         )
@@ -396,6 +507,7 @@ def run_pretrain(
         last_dir = od / "last"
 
         tokens_seen = 0
+        warm_tokens = 0
         step = 0
         epoch = 0
         nan_streak = 0
@@ -406,9 +518,11 @@ def run_pretrain(
 
         if dctx.is_main:
             n_params = sum(p.numel() for p in base_model.parameters())
+            n_non_emb = _count_non_embedding_params(base_model)
             print(
                 f"[pretrain] starting {eff_spec.recipe_name}/{eff_spec.backbone} "
-                f"({n_params / 1e6:.2f}M params) world_size={dctx.world_size} pack={pack_tokens} "
+                f"({n_params / 1e6:.2f}M total / {n_non_emb / 1e6:.2f}M non-emb) "
+                f"lr={eff_lr:.1e} wd={eff_wd:g} world_size={dctx.world_size} pack={pack_tokens} "
                 f"est_steps={est_steps} target_tok={pretrain_spec.target_tokens / 1e6:.0f}M",
                 flush=True,
             )
@@ -416,8 +530,10 @@ def run_pretrain(
         snap_targets = sorted({int(t) for t in pretrain_spec.snapshot_tokens if int(t) > 0})
         snap_saved: set[int] = set()
         use_persist_tr = (
-            isinstance(tr_ds, ContinuousPretrainDataset) and pretrain_spec.num_workers > 0
+            isinstance(tr_ds, (ContinuousPretrainDataset, MotorPretrainDataset))
+            and pretrain_spec.num_workers > 0
         )
+        tr_prefetch = 2 if (is_motor_recipe and eff_surv_code_targets >= 4096) else 4
         tr_loader_persist: DataLoader[Any] | None = (
             DataLoader(
                 tr_ds,
@@ -426,12 +542,14 @@ def run_pretrain(
                 pin_memory=(dctx.device.type == "cuda"),
                 collate_fn=collate_fn,
                 persistent_workers=True,
-                prefetch_factor=4,
+                prefetch_factor=tr_prefetch,
             )
             if use_persist_tr
             else None
         )
-        is_apollo_model = isinstance(base_model, ApolloFoundationModel)
+        supports_return_metrics = isinstance(
+            base_model, (ApolloFoundationModel, MotorFoundationModel)
+        )
         t_win = time.perf_counter()
         win_tok = 0
         win_steps = 0
@@ -462,14 +580,17 @@ def run_pretrain(
                 step += 1
                 if step <= warm:
                     mult = step / max(1, warm)
+                    if step == warm:
+                        warm_tokens = tokens_seen
                 else:
-                    # Drive cosine decay from actual token progress so LR doesn't hit min_lr early
-                    prog = min(1.0, float(tokens_seen) / float(max(1, pretrain_spec.target_tokens)))
+                    # Smooth post-warmup cosine decay from 1.0 down to min_lr_ratio
+                    denom_tok = max(1, pretrain_spec.target_tokens - warm_tokens)
+                    prog = min(1.0, max(0.0, float(tokens_seen - warm_tokens)) / float(denom_tok))
                     mult = pretrain_spec.min_lr_ratio + (1.0 - pretrain_spec.min_lr_ratio) * 0.5 * (
                         1.0 + math.cos(math.pi * prog)
                     )
                 for pg in opt.param_groups:
-                    pg["lr"] = pretrain_spec.lr * mult
+                    pg["lr"] = eff_lr * mult
 
                 want_log = step % pretrain_spec.log_every == 0 or step == 1
                 bg = batch.to(dctx.device)
@@ -479,7 +600,7 @@ def run_pretrain(
                     dtype=torch.bfloat16,
                     enabled=(dctx.device.type == "cuda"),
                 ):
-                    if is_apollo_model:
+                    if supports_return_metrics:
                         loss, m = model(
                             bg, surv_weight=pretrain_spec.surv_weight, return_metrics=want_log
                         )
@@ -723,6 +844,12 @@ def run_pretrain(
             summary = _json_safe(
                 {
                     "total_params": int(sum(p.numel() for p in base_model.parameters())),
+                    "non_embedding_params": int(_count_non_embedding_params(base_model)),
+                    "effective_lr": eff_lr,
+                    "effective_weight_decay": eff_wd,
+                    "effective_adam_beta2": eff_beta2,
+                    "effective_surv_code_targets": eff_surv_code_targets,
+                    "effective_surv_max_anchors_pack": eff_surv_max_anchors,
                     "steps": step,
                     "tokens_seen": tokens_seen,
                     "seconds": round(elapsed, 2),

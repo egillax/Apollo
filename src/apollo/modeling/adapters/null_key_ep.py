@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from apollo.modeling.embeddings import RMSNorm, TimePLR
 from apollo.modeling.packing import PackedBatch
 
 if TYPE_CHECKING:
+    from apollo.modeling.objectives.motor import MotorSurvivalHead
     from apollo.modeling.registry import FoundationModel
 
 
@@ -746,6 +748,90 @@ class PromptProbeHead(nn.Module):
             self.bin_mix.bias.fill_(float(prior_logit))
 
 
+class CanonicalLinearHead(nn.Module):
+    """Pure linear head on frozen ``h_last`` (binary logistic or proportional-hazards PE)."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        *,
+        task_type: TaskType = "binary",
+        n_surv_bins: int = 6,
+        prior_logit: float = 0.0,
+        init_log_haz: NDArray[np.float64] | None = None,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.task_type: TaskType = task_type
+        self.n_surv_bins = int(n_surv_bins)
+        if task_type == "binary":
+            self.weight = nn.Parameter(torch.zeros(1, self.hidden_size, dtype=torch.float32))
+            self.bias = nn.Parameter(torch.tensor([float(prior_logit)], dtype=torch.float32))
+        else:
+            self.weight = nn.Parameter(torch.zeros(2, self.hidden_size, dtype=torch.float32))
+            if init_log_haz is not None:
+                b_init = torch.as_tensor(init_log_haz, dtype=torch.float32).reshape(
+                    2, self.n_surv_bins
+                )
+            else:
+                b_init = torch.full((2, self.n_surv_bins), -8.0, dtype=torch.float32)
+            self.bias = nn.Parameter(b_init)
+
+    def forward(self, h_last: torch.Tensor) -> torch.Tensor:
+        """Return binary logits ``[B, 1]`` or competing-risk natural-log hazards ``[B, 2, K]``."""
+        with torch.amp.autocast(device_type=h_last.device.type, enabled=False):
+            hf = h_last.float()
+            if self.task_type == "binary":
+                return F.linear(hf, self.weight.float(), self.bias.float())
+            lin = F.linear(hf, self.weight.float())  # [B, 2]
+            return lin.unsqueeze(-1) + self.bias.float().unsqueeze(0)
+
+
+class MotorCanonicalSurvHead(nn.Module):
+    """Stanford FEMR MOTOR-native low-rank survival probe reusing pretrained ``final_layer``.
+
+    Matches ``femr/src/femr/models/linear_probe.py:228-265`` & ``scripts.py:261-268``: projects
+    ``h_last`` through pretrained ``MotorSurvivalHead.final_layer`` into ``[B, K_pretrain, D-1]``,
+    slices the ``n_active_bins`` intervals intersecting ``(0, tar_days]``, and scores each cause
+    with a single low-rank vector ``(cause_weight[c], cause_bias[c])`` in base-2 hazard space,
+    returning natural-log daily hazards ``ln(2) * log2_haz`` of shape ``[B, 2, n_active_bins]``.
+    """
+
+    def __init__(self, surv_head: MotorSurvivalHead, *, n_active_bins: int) -> None:
+        super().__init__()
+        if not isinstance(surv_head.final_layer, nn.Linear):
+            raise SpecError("MotorCanonicalSurvHead requires MotorSurvivalHead.final_layer")
+        self.n_pretrain_bins = int(surv_head.n_bins)
+        self.dim = int(surv_head.dim)
+        self.n_active_bins = max(1, min(int(n_active_bins), self.n_pretrain_bins))
+        self.final_layer: nn.Linear = copy.deepcopy(surv_head.final_layer)
+        self.cause_weight = nn.Parameter(torch.zeros(2, self.dim - 1, dtype=torch.float32))
+        self.cause_bias = nn.Parameter(torch.full((2, 1), -10.0, dtype=torch.float32))
+
+    def project_binned(self, h_last: torch.Tensor) -> torch.Tensor:
+        """Compute active time-binned representations ``[B, n_active_bins, D - 1]`` in FP32."""
+        b_sz = int(h_last.shape[0])
+        h_in = (
+            h_last
+            if torch.is_autocast_enabled(h_last.device.type)
+            else h_last.to(self.final_layer.weight.dtype)
+        )
+        binned = self.final_layer(h_in).float().view(b_sz, self.n_pretrain_bins, self.dim - 1)
+        return binned[:, : self.n_active_bins, :]
+
+    def forward(self, h_last: torch.Tensor, *, frozen_final: bool = False) -> torch.Tensor:
+        """Return competing-risk natural-log daily hazards ``[B, 2, n_active_bins]``."""
+        if frozen_final:
+            with torch.no_grad():
+                binned = self.project_binned(h_last)
+        else:
+            binned = self.project_binned(h_last)
+        with torch.amp.autocast(device_type=h_last.device.type, enabled=False):
+            log2_h = torch.einsum("bkd,cd->bck", binned.float(), self.cause_weight.float())
+            log2_h = log2_h + self.cause_bias.float().view(1, 2, 1)
+            return (math.log(2.0) * log2_h).clamp(-25.0, 5.0)
+
+
 class ResidualSwiGLUHead(nn.Module):
     """Norm-preserving linear + SwiGLU residual head with near-exact step-0 prior calibration."""
 
@@ -832,12 +918,30 @@ class DownstreamClassifier(nn.Module):
         self.v3_q_norm: RMSNorm | None = None
         self.v3_head: ResidualSwiGLUHead | None = None
         self.prompt_head: PromptProbeHead | None = None
+        self.canon_lin: CanonicalLinearHead | None = None
+        self.motor_canon_surv: MotorCanonicalSurvHead | None = None
         self.warmstarted_from_query_surv: bool = False
 
+        from apollo.modeling.objectives.motor import MotorSurvivalHead
         from apollo.modeling.objectives.unified_gen_surv import ApolloQuerySurvHead
 
         surv_head = getattr(model, "surv_head", None)
-        if self.readout == "prompt_probe":
+        bias_target: nn.Parameter | None = None
+        if self.readout == "canonical_linear":
+            if task_type == "competing_risk" and isinstance(surv_head, MotorSurvivalHead):
+                self.motor_canon_surv = MotorCanonicalSurvHead(
+                    surv_head, n_active_bins=self.n_surv_bins
+                )
+                self.n_surv_bins = self.motor_canon_surv.n_active_bins
+            else:
+                self.canon_lin = CanonicalLinearHead(
+                    h_dim,
+                    task_type=task_type,
+                    n_surv_bins=self.n_surv_bins,
+                    prior_logit=prior_logit,
+                    init_log_haz=init_log_haz,
+                )
+        elif self.readout == "prompt_probe":
             if not isinstance(surv_head, ApolloQuerySurvHead):
                 raise SpecError(
                     "readout='prompt_probe' requires a checkpoint pretrained with "
@@ -920,13 +1024,16 @@ class DownstreamClassifier(nn.Module):
             nn.init.zeros_(self.ep_head.weight)
             bias_target = self.ep_head.bias
 
-        with torch.no_grad():
-            if task_type == "binary":
-                bias_target.fill_(float(prior_logit))
-            elif init_log_haz is not None:
-                bias_target.copy_(torch.as_tensor(init_log_haz.reshape(-1), dtype=torch.float32))
-            else:
-                bias_target.fill_(-8.0)
+        if bias_target is not None:
+            with torch.no_grad():
+                if task_type == "binary":
+                    bias_target.fill_(float(prior_logit))
+                elif init_log_haz is not None:
+                    bias_target.copy_(
+                        torch.as_tensor(init_log_haz.reshape(-1), dtype=torch.float32)
+                    )
+                else:
+                    bias_target.fill_(-8.0)
 
     def warmstart_pool_modules(self) -> list[nn.Module]:
         """Return pretrained pooler modules warm-started from ``ApolloQuerySurvHead``."""
@@ -950,6 +1057,11 @@ class DownstreamClassifier(nn.Module):
 
     def probe_head_modules(self) -> list[nn.Module]:
         """Return trainable readout head modules for frozen probing and caching."""
+        if self.readout == "canonical_linear":
+            if self.motor_canon_surv is not None:
+                return [self.motor_canon_surv]
+            assert self.canon_lin is not None
+            return [self.canon_lin]
         if self.readout == "prompt_probe":
             assert self.prompt_head is not None
             return [self.prompt_head]
@@ -1008,6 +1120,14 @@ class DownstreamClassifier(nn.Module):
         else:
             with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_amp):
                 h, x0 = self.model.encode(batch, return_x0=True)
+
+        if self.readout == "canonical_linear":
+            h_last = h[0, batch.last_idx].float()
+            if self.motor_canon_surv is not None:
+                return self.motor_canon_surv(h_last, frozen_final=frozen_backbone)
+            assert self.canon_lin is not None
+            out_cl = self.canon_lin(h_last).float()
+            return out_cl.squeeze(-1) if self.task_type == "binary" else out_cl
 
         if batch.pred_gap_min is None or batch.pred_age_yrs is None:
             raise DataError(

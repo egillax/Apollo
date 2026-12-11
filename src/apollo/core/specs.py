@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Literal, Self
 
@@ -41,13 +42,19 @@ MOTOR_DEFAULT_EDGES_DAYS: tuple[float, ...] = (
     180.0,
     365.0,
     1095.0,
-    3650.0,
+    float("inf"),
 )
 
 SplitName = Literal["train", "tuning", "held_out"]
 TaskType = Literal["binary", "competing_risk"]
 ReadoutType = Literal[
-    "efficient_probing", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear", "zeroshot"
+    "efficient_probing",
+    "structured_ep",
+    "prompt_probe",
+    "numeric_ep_v3",
+    "linear",
+    "canonical_linear",
+    "zeroshot",
 ]
 BackboneName = Literal["hybrid_gdn2", "causal_transformer"]
 RecipeName = Literal[
@@ -90,6 +97,7 @@ class ModelSpec:
     time_dim: int = 64
     use_time_bias: bool = True
     use_rope: bool = True
+    use_age_rope: bool = False
     use_ada_rmsnorm: bool = True
     use_resformer: bool = True
     learnable_time_slopes: bool = False
@@ -122,6 +130,7 @@ class ModelSpec:
     query_surv_open_vocab_neg: int = 256
     motor_hierarchical: bool = True
     motor_ont_vocab_size: int = 0
+    motor_data_driven_bins: bool = False
     delphi_t_min_days: float = 0.0
     delphi_no_event_gap_days: float = 1826.25
     cehrgpt_att_granularity: Literal["compact", "fine"] = "compact"
@@ -247,7 +256,10 @@ class ModelSpec:
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
         d = asdict(self)
-        d["surv_edges_days"] = list(self.surv_edges_days)
+        d["surv_edges_days"] = [
+            "inf" if (math.isinf(float(x)) and float(x) > 0.0) else float(x)
+            for x in self.surv_edges_days
+        ]
         d["every_query_horizons_days"] = list(self.every_query_horizons_days)
         return d
 
@@ -257,7 +269,10 @@ class ModelSpec:
         valid = {f.name for f in fields(cls)}
         kw = {k: v for k, v in data.items() if k in valid}
         if "surv_edges_days" in kw and isinstance(kw["surv_edges_days"], list):
-            kw["surv_edges_days"] = tuple(float(x) for x in kw["surv_edges_days"])
+            kw["surv_edges_days"] = tuple(
+                float("inf") if (x is None or str(x).lower() in ("inf", "+inf")) else float(x)
+                for x in kw["surv_edges_days"]
+            )
         if "every_query_horizons_days" in kw and isinstance(kw["every_query_horizons_days"], list):
             kw["every_query_horizons_days"] = tuple(
                 float(x) for x in kw["every_query_horizons_days"]
@@ -272,18 +287,19 @@ class PretrainSpec:
     max_seq_len: int = 2048
     pack_tokens: int = 32768
     target_tokens: int = 1_200_000_000
-    lr: float = 4e-4
+    lr: float | None = None
     min_lr_ratio: float = 0.1
-    weight_decay: float = 0.1
+    weight_decay: float | None = None
+    adam_beta2: float | None = None
     warmup_steps: int = 1000
     grad_clip: float = 1.0
     eval_every: int = 2000
     val_batches: int = 80
     log_every: int = 100
-    surv_code_targets: int = 512
+    surv_code_targets: int | None = None
     surv_lab_targets: int = 128
     surv_weight: float = 1.0
-    surv_max_anchors_pack: int = 1536
+    surv_max_anchors_pack: int | None = None
     surv_tempered: bool | None = None
     snapshot_tokens: tuple[int, ...] = ()
     num_workers: int = 6
@@ -297,10 +313,16 @@ class PretrainSpec:
             raise SpecError(f"pack_tokens must be >= 2, got {self.pack_tokens}")
         if self.target_tokens <= 0:
             raise SpecError(f"target_tokens must be > 0, got {self.target_tokens}")
-        if self.lr <= 0.0:
+        if self.lr is not None and self.lr <= 0.0:
             raise SpecError(f"lr must be > 0, got {self.lr}")
-        if self.weight_decay < 0.0:
+        if self.weight_decay is not None and self.weight_decay < 0.0:
             raise SpecError(f"weight_decay must be >= 0, got {self.weight_decay}")
+        if self.adam_beta2 is not None and not (0.0 < self.adam_beta2 < 1.0):
+            raise SpecError(f"adam_beta2 must be in (0, 1), got {self.adam_beta2}")
+        if self.surv_code_targets is not None and self.surv_code_targets < 0:
+            raise SpecError(f"surv_code_targets must be >= 0, got {self.surv_code_targets}")
+        if self.surv_max_anchors_pack is not None and self.surv_max_anchors_pack < 0:
+            raise SpecError(f"surv_max_anchors_pack must be >= 0, got {self.surv_max_anchors_pack}")
         if self.warmup_steps < 0:
             raise SpecError(f"warmup_steps must be >= 0, got {self.warmup_steps}")
         if self.eval_every <= 0:
@@ -323,7 +345,9 @@ class AdaptSpec:
 
     task_type: TaskType = "binary"
     mode: Literal["ep_probe", "linear_probe", "ft", "both", "zeroshot"] = "both"
-    readout: Literal["ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"] = "ep"
+    readout: Literal[
+        "ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear", "canonical_linear"
+    ] = "ep"
     max_seq_len: int = 4096
     pack_tokens: int = 49152
     eval_pack_tokens: int = 0
@@ -379,7 +403,14 @@ class AdaptSpec:
         valid_modes = ("ep_probe", "linear_probe", "ft", "both", "zeroshot")
         if self.mode not in valid_modes:
             raise SpecError(f"Invalid AdaptSpec.mode {self.mode!r}; expected one of {valid_modes}")
-        valid_readouts = ("ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear")
+        valid_readouts = (
+            "ep",
+            "structured_ep",
+            "prompt_probe",
+            "numeric_ep_v3",
+            "linear",
+            "canonical_linear",
+        )
         if self.readout not in valid_readouts:
             raise SpecError(
                 f"Invalid AdaptSpec.readout {self.readout!r}; expected one of {valid_readouts}"

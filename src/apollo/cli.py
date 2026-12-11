@@ -185,12 +185,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_pt.add_argument("--target-tokens", type=int, default=1_200_000_000)
     p_pt.add_argument("--max-seq-len", type=int, default=2048)
     p_pt.add_argument("--pack-tokens", type=int, default=32768)
-    p_pt.add_argument("--lr", type=float, default=4e-4)
+    p_pt.add_argument("--lr", type=float, default=None)
+    p_pt.add_argument("--min-lr-ratio", type=float, default=0.1)
+    p_pt.add_argument("--weight-decay", type=float, default=None)
+    p_pt.add_argument("--adam-beta2", type=float, default=None)
+    p_pt.add_argument("--warmup-steps", type=int, default=1000)
     p_pt.add_argument("--eval-every", type=int, default=2000)
     p_pt.add_argument("--val-batches", type=int, default=80)
-    p_pt.add_argument("--surv-code-targets", type=int, default=512)
+    p_pt.add_argument("--surv-code-targets", type=int, default=None)
     p_pt.add_argument("--surv-lab-targets", type=int, default=128)
-    p_pt.add_argument("--surv-max-anchors-pack", type=int, default=1536)
+    p_pt.add_argument("--surv-rank", type=int, default=None)
+    p_pt.add_argument("--surv-max-anchors-pack", type=int, default=None)
     p_pt.add_argument("--num-workers", type=int, default=6)
     p_pt.add_argument("--no-compile", action="store_true")
     p_pt.add_argument("--seed", type=int, default=1)
@@ -206,7 +211,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--mode", choices=_ADAPT_MODES, default="both")
     p_ad.add_argument(
         "--readout",
-        choices=("ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"),
+        choices=(
+            "ep",
+            "structured_ep",
+            "prompt_probe",
+            "numeric_ep_v3",
+            "linear",
+            "canonical_linear",
+        ),
         default="ep",
     )
     p_ad.add_argument("--n-queries", type=int, default=None)
@@ -288,7 +300,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--mode", choices=_ADAPT_MODES, default="ep_probe")
     p_bm.add_argument(
         "--readout",
-        choices=("ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"),
+        choices=(
+            "ep",
+            "structured_ep",
+            "prompt_probe",
+            "numeric_ep_v3",
+            "linear",
+            "canonical_linear",
+        ),
         default="ep",
     )
     p_bm.add_argument("--n-queries", type=int, default=None)
@@ -299,6 +318,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--warmstart-pool-lr-mult", type=float, default=0.1)
     p_bm.add_argument("--warmstart-head-warmup-frac", type=float, default=0.15)
     p_bm.add_argument("--probe-patience", type=int, default=None)
+    p_bm.add_argument("--probe-evals-per-epoch", type=int, default=2)
+    p_bm.add_argument("--probe-max-steps", type=int, default=5000)
+    p_bm.add_argument("--ft-max-steps", type=int, default=8000)
+    p_bm.add_argument("--target-steps-per-epoch", type=int, default=600)
     p_bm.add_argument("--lr-probe", type=float, default=1e-3)
     p_bm.add_argument("--lr-backbone", type=float, default=1e-5)
     p_bm.add_argument("--lr-head", type=float, default=1e-5)
@@ -331,6 +354,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--target-tokens", type=int, default=10_000_000)
     p_bm.add_argument("--max-seq-len", type=int, default=512)
     p_bm.add_argument("--pack-tokens", type=int, default=4096)
+    p_bm.add_argument("--lr", type=float, default=None)
+    p_bm.add_argument("--min-lr-ratio", type=float, default=0.1)
+    p_bm.add_argument("--weight-decay", type=float, default=None)
+    p_bm.add_argument("--adam-beta2", type=float, default=None)
+    p_bm.add_argument("--warmup-steps", type=int, default=1000)
+    p_bm.add_argument("--surv-code-targets", type=int, default=None)
+    p_bm.add_argument("--surv-rank", type=int, default=None)
+    p_bm.add_argument("--surv-max-anchors-pack", type=int, default=None)
     p_bm.add_argument("--tar-days", type=float, default=None)
     p_bm.add_argument("--horizons", type=str, default="")
     p_bm.add_argument("--num-workers", type=int, default=2)
@@ -373,9 +404,7 @@ def main(argv: list[str] | None = None) -> int:
             adbc_driver=args.adbc_driver,
             db_path=args.db_path,
         )
-        tbl_list = (
-            [t.strip() for t in args.tables.split(",") if t.strip()] if args.tables else None
-        )
+        tbl_list = [t.strip() for t in args.tables.split(",") if t.strip()] if args.tables else None
         dialect = "databricks" if backend == "databricks" else "standard"
         try:
             manifest_fp = export_omop_parquet(
@@ -421,41 +450,6 @@ def main(argv: list[str] | None = None) -> int:
                 indent=2,
             )
         )
-        return 0
-
-    if args.cmd == "export-omop-parquet":
-        backend = cast(ExportBackend, args.backend)
-        con = open_omop_connection(
-            backend,
-            uri=args.uri,
-            server_hostname=args.server_hostname,
-            http_path=args.http_path,
-            adbc_driver=args.adbc_driver,
-            db_path=args.db_path,
-        )
-        tbl_list = (
-            [t.strip() for t in args.tables.split(",") if t.strip()] if args.tables else None
-        )
-        dialect = "databricks" if backend == "databricks" else "standard"
-        try:
-            manifest_fp = export_omop_parquet(
-                con,
-                args.out_dir,
-                cdm_schema=args.cdm_schema,
-                vocab_schema=args.vocab_schema,
-                dialect=dialect,
-                tables=tbl_list,
-                person_buckets=int(args.person_buckets),
-                batch_rows=int(args.batch_rows),
-                rows_per_file=int(args.rows_per_file),
-                overwrite=bool(args.overwrite),
-            )
-        finally:
-            try:
-                con.close()
-            except Exception:
-                pass
-        print(f"Exported OMOP Parquet directory (manifest: {manifest_fp})")
         return 0
 
     if args.cmd == "pretrain":
@@ -515,6 +509,12 @@ def main(argv: list[str] | None = None) -> int:
                     rec_kw["use_obj_num_v3"] = True
             if args.surv_rollup_ontology:
                 rec_kw["surv_rollup_ontology"] = True
+        if args.surv_rank is not None:
+            if args.recipe != "motor":
+                raise SpecError(
+                    f"--surv-rank is only supported for --recipe 'motor', got {args.recipe!r}"
+                )
+            rec_kw["surv_rank"] = int(args.surv_rank)
         if args.query_surv and args.recipe != "unified_v4":
             recipe = get_recipe("unified_v4", **rec_kw)
         else:
@@ -529,6 +529,10 @@ def main(argv: list[str] | None = None) -> int:
             pack_tokens=args.pack_tokens,
             target_tokens=args.target_tokens,
             lr=args.lr,
+            min_lr_ratio=args.min_lr_ratio,
+            weight_decay=args.weight_decay,
+            adam_beta2=args.adam_beta2,
+            warmup_steps=args.warmup_steps,
             eval_every=args.eval_every,
             val_batches=args.val_batches,
             surv_code_targets=args.surv_code_targets,
@@ -562,7 +566,14 @@ def main(argv: list[str] | None = None) -> int:
             task_type=cast(TaskType, args.task_type),
             mode=cast(Literal["ep_probe", "linear_probe", "ft", "both", "zeroshot"], args.mode),
             readout=cast(
-                Literal["ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"],
+                Literal[
+                    "ep",
+                    "structured_ep",
+                    "prompt_probe",
+                    "numeric_ep_v3",
+                    "linear",
+                    "canonical_linear",
+                ],
                 args.readout,
             ),
             n_queries=n_q,
@@ -644,11 +655,15 @@ def main(argv: list[str] | None = None) -> int:
         }
         if args.backbone is not None:
             rec_kw["backbone"] = cast(BackboneName, args.backbone)
-        rec_list = [
-            get_recipe(r.strip(), **rec_kw)  # type: ignore[arg-type]
-            for r in args.recipes.split(",")
-            if r.strip()
-        ]
+        rec_names = [r.strip() for r in args.recipes.split(",") if r.strip()]
+        if args.surv_rank is not None and "motor" not in rec_names:
+            raise SpecError(f"--surv-rank requires 'motor' in --recipes, got {args.recipes!r}")
+        rec_list = []
+        for r_name in rec_names:
+            r_kw = dict(rec_kw)
+            if args.surv_rank is not None and r_name == "motor":
+                r_kw["surv_rank"] = int(args.surv_rank)
+            rec_list.append(get_recipe(r_name, **r_kw))  # type: ignore[arg-type]
         horizons = (
             tuple(float(x.strip()) for x in args.horizons.split(",") if x.strip())
             if args.horizons
@@ -658,6 +673,13 @@ def main(argv: list[str] | None = None) -> int:
             max_seq_len=args.max_seq_len,
             pack_tokens=args.pack_tokens,
             target_tokens=args.target_tokens,
+            lr=args.lr,
+            min_lr_ratio=args.min_lr_ratio,
+            weight_decay=args.weight_decay,
+            adam_beta2=args.adam_beta2,
+            warmup_steps=args.warmup_steps,
+            surv_code_targets=args.surv_code_targets,
+            surv_max_anchors_pack=args.surv_max_anchors_pack,
             num_workers=args.num_workers,
             compile_flex=not args.no_compile,
             seed=args.seed,
@@ -671,7 +693,14 @@ def main(argv: list[str] | None = None) -> int:
             task_type=cast(TaskType, args.task_type),
             mode=cast(Literal["ep_probe", "linear_probe", "ft", "both", "zeroshot"], args.mode),
             readout=cast(
-                Literal["ep", "structured_ep", "prompt_probe", "numeric_ep_v3", "linear"],
+                Literal[
+                    "ep",
+                    "structured_ep",
+                    "prompt_probe",
+                    "numeric_ep_v3",
+                    "linear",
+                    "canonical_linear",
+                ],
                 args.readout,
             ),
             n_queries=n_q,

@@ -40,6 +40,7 @@ class Backbone(Protocol):
         c_t: Any = None,  # noqa: ANN401
         dt_min: Any = None,  # noqa: ANN401
         is_prefix_1d: Any = None,  # noqa: ANN401
+        age_days: Any = None,  # noqa: ANN401
         tie_key_age: Any = None,  # noqa: ANN401
         tie_tgt_age: Any = None,  # noqa: ANN401
         tie_has_earlier: Any = None,  # noqa: ANN401

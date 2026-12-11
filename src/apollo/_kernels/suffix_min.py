@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from numpy.typing import NDArray
 
@@ -24,6 +26,7 @@ def compute_suffix_min_targets(
     low_q_thresh: float = 0.10,
     high_q_thresh: float = 0.90,
     val_quintiles: bool = False,
+    anc_cut_sec: NDArray[np.int64] | None = None,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
     """Compute exact death- and observation-period-censored earliest time-to-event per anchor.
 
@@ -48,6 +51,9 @@ def compute_suffix_min_targets(
         low_q_thresh: Quantile threshold for low tail (default ``0.10``).
         high_q_thresh: Quantile threshold for high tail (default ``0.90``).
         val_quintiles: If True, bucket labs into 5 disjoint clinical value strata.
+        anc_cut_sec: Optional strictly-after future cutoff timestamps ``(K,)`` (defaults to
+            ``anc_t_sec``). Used with ``daily_anchors=True`` to exclude same-day repeats while
+            measuring ``dt`` from ``anc_t_sec``.
 
     Returns:
         Tuple ``(c_days_f32, next_dt_f32)`` with shapes ``(K,)`` and ``(K, M)``.
@@ -73,20 +79,25 @@ def compute_suffix_min_targets(
     ).astype(np.float32)
     max_t_cens = int(np.max(t_cens_arr))
 
+    cut_sec = anc_t_sec if anc_cut_sec is None else np.asarray(anc_cut_sec, dtype=np.int64)
     earliest = np.full((k_anc, n_targets), INF_SEC, dtype=np.int64)
     if fut_codes.size > 0:
-        valid_t = (fut_times_sec > int(anc_t_sec[0])) & (fut_times_sec <= max_t_cens)
+        valid_t = (fut_times_sec > int(cut_sec[0])) & (fut_times_sec <= max_t_cens)
         if np.any(valid_t):
             ev_t_parts: list[NDArray[np.int64]] = []
             ev_id_parts: list[NDArray[np.int64]] = []
 
-            cs = code_to_slot[fut_codes]
+            cs_ok = (fut_codes >= 0) & (fut_codes < code_to_slot.size)
+            cs = np.where(cs_ok, code_to_slot[np.clip(fut_codes, 0, code_to_slot.size - 1)], -1)
             mc = valid_t & (cs >= 0)
             if np.any(mc):
                 ev_t_parts.append(fut_times_sec[mc])
                 ev_id_parts.append(cs[mc].astype(np.int64))
 
-            lb = lab_to_base_slot[fut_codes]
+            lb_ok = (fut_codes >= 0) & (fut_codes < lab_to_base_slot.size)
+            lb = np.where(
+                lb_ok, lab_to_base_slot[np.clip(fut_codes, 0, lab_to_base_slot.size - 1)], -1
+            )
             has_lab = valid_t & (lb >= 0) & (fut_num_q >= 0.0)
             if np.any(has_lab):
                 if val_quintiles:
@@ -117,7 +128,7 @@ def compute_suffix_min_targets(
             if ev_t_parts:
                 ev_t = np.concatenate(ev_t_parts) if len(ev_t_parts) > 1 else ev_t_parts[0]
                 ev_tid = np.concatenate(ev_id_parts) if len(ev_id_parts) > 1 else ev_id_parts[0]
-                ev_b = np.searchsorted(anc_t_sec, ev_t, side="left") - 1
+                ev_b = np.searchsorted(cut_sec, ev_t, side="left") - 1
                 ok_b = (ev_b >= 0) & (ev_b < k_anc)
                 if np.any(ok_b):
                     np.minimum.at(earliest, (ev_b[ok_b], ev_tid[ok_b]), ev_t[ok_b])
@@ -192,10 +203,11 @@ def compute_open_vocab_tail_targets(
         tc_f = tc_f[order]
         tt_f = tt_f[order]
 
-    h_max_sec = int(np.ceil(h_max_days * SEC_PER_DAY))
+    finite_h = math.isfinite(h_max_days)
+    h_max_sec = math.ceil(h_max_days * SEC_PER_DAY) if finite_h else INF_SEC
     for a_i in range(k_anc):
         ta = int(anc_t_sec[a_i])
-        t_lim = min(int(t_cens_arr[a_i]), ta + h_max_sec)
+        t_lim = min(int(t_cens_arr[a_i]), ta + h_max_sec) if finite_h else int(t_cens_arr[a_i])
         if t_lim <= ta:
             continue
         lo = int(np.searchsorted(tt_f, ta, side="right"))

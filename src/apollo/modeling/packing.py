@@ -356,7 +356,14 @@ def collate_packed(
             else None
         )
         if surv_max_anchors_pack > 0 and a_idx.size > surv_max_anchors_pack:
-            pick = np.linspace(0, a_idx.size - 1, surv_max_anchors_pack, dtype=np.int64)
+            # Unbiased reproducible random subsampling (avoids deterministic spacing bias)
+            seed_sub = (
+                int(a_idx.size) * 1_000_003 + int(row_indices[0]) * 9_176 + int(a_idx[-1]) * 31
+            ) & 0x7FFFFFFF
+            rng_sub = np.random.default_rng(seed_sub)
+            pick = np.sort(
+                rng_sub.choice(a_idx.size, size=int(surv_max_anchors_pack), replace=False)
+            )
             a_idx, a_doc, a_c, a_dt = a_idx[pick], a_doc[pick], a_c[pick], a_dt[pick]
             if a_gap is not None:
                 a_gap = a_gap[pick]

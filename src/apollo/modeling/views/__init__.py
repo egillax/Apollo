@@ -15,6 +15,7 @@ from apollo.modeling.views.binned import EthosDownstreamDataset, EthosPretrainDa
 from apollo.modeling.views.continuous import (
     ContinuousDownstreamDataset,
     ContinuousPretrainDataset,
+    estimate_motor_time_bins,
     estimate_null_survival_stats,
     estimate_tail_survival_stats,
 )
@@ -195,6 +196,7 @@ __all__: list[str] = [
     "PretrainViewDataset",
     "build_downstream_dataset",
     "build_pretrain_dataset",
+    "estimate_motor_time_bins",
     "estimate_null_survival_stats",
     "estimate_tail_survival_stats",
 ]

@@ -15,6 +15,7 @@ from apollo.core.specs import ModelSpec
 from apollo.modeling.backbones.causal_transformer import (
     SwiGLU,
     TransformerBlock,
+    age_rope_cos_sin,
     build_causal_doc_mask,
     rope_cos_sin,
 )
@@ -286,6 +287,7 @@ class HybridGDN2Backbone(nn.Module):
         c_t: torch.Tensor | None = None,
         dt_min: torch.Tensor | None = None,
         is_prefix_1d: torch.Tensor | None = None,
+        age_days: torch.Tensor | None = None,
         tie_key_age: torch.Tensor | None = None,
         tie_tgt_age: torch.Tensor | None = None,
         tie_has_earlier: torch.Tensor | None = None,
@@ -306,12 +308,15 @@ class HybridGDN2Backbone(nn.Module):
                     f"got [{int(cu_seqlens[0].item())}, {cu_end}]"
                 )
             self._verified_cu = True
-        rope_theta = (
-            500_000.0
-            if (self.spec.use_prefix_exempt_alibi and self.spec.rope_theta == 10_000.0)
-            else self.spec.rope_theta
-        )
-        cos, sin = rope_cos_sin(ts_pos_id, self.head_dim, rope_theta)
+        if self.spec.use_age_rope and age_days is not None:
+            cos, sin = age_rope_cos_sin(age_days, self.head_dim)
+        else:
+            rope_theta = (
+                500_000.0
+                if (self.spec.use_prefix_exempt_alibi and self.spec.rope_theta == 10_000.0)
+                else self.spec.rope_theta
+            )
+            cos, sin = rope_cos_sin(ts_pos_id, self.head_dim, rope_theta)
         compile_mask = bool(self.spec.compile_flex and x0.is_cuda)
         bm = (
             build_causal_doc_mask(

@@ -514,9 +514,10 @@ class UnifiedPESurvivalHead(nn.Module):
             else h_sel.to(self.w_h.weight.dtype)
         )
         h_proj = self.w_h(h_in).float().view(s_len, self.n_bins, self.rank)
-        eta = torch.einsum("skd,md->smk", h_proj, t_proj) * (self.rank**-0.5)
-        eta = eta + self.bias.float().unsqueeze(0)
-        return eta.clamp(self.log_haz_min, 5.0)
+        with torch.amp.autocast(device_type=h_sel.device.type, enabled=False):
+            eta = torch.einsum("skd,md->smk", h_proj.float(), t_proj.float()) * (self.rank**-0.5)
+            eta = eta + self.bias.float().unsqueeze(0)
+            return eta.clamp(self.log_haz_min, 5.0)
 
     def forward_loss(
         self, h: torch.Tensor, batch: PackedBatch, code_emb_weight: torch.Tensor
