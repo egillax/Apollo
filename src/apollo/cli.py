@@ -143,6 +143,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_io.add_argument("--threads", type=int, default=0)
     p_io.add_argument("--memory-limit", type=str, default=None)
     p_io.add_argument("--temp-dir", type=Path, default=None)
+    p_io.add_argument(
+        "--shift-discharge-conditions",
+        action="store_true",
+        help=(
+            "Shift condition_occurrence rows stamped at visit_start_datetime to "
+            "visit_end_datetime (prevents inpatient discharge-billing leakage)"
+        ),
+    )
 
     p_eo = sub.add_parser(
         "export-omop-parquet",
@@ -440,6 +448,7 @@ def main(argv: list[str] | None = None) -> int:
             threads=args.threads,
             memory_limit=args.memory_limit,
             temp_dir=args.temp_dir,
+            shift_discharge_conditions=bool(args.shift_discharge_conditions),
         )
         print(
             json.dumps(
