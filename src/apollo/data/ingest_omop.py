@@ -108,6 +108,25 @@ _OMOP_EVENT_TABLES: tuple[
     ),
 )
 
+# OMOP Standard Type Concept IDs identifying post-hoc billing / discharge-summary records:
+#   32821 = EHR billing record
+#   32823 = EHR discharge record
+#   32824 = EHR discharge summary
+# Genuine admission-time clinical findings use e.g. 32817 (EHR), 32818 (EHR administration),
+# 32833 (EHR order), 32838 (EHR prescription), or 32856 (Lab), so filtering on these type
+# concepts shifts discharge-billed codes across all domain-routed tables without moving real
+# admission-time vitals, labs, or clinical observations.
+_BILLING_TYPE_CONCEPT_IDS: tuple[int, ...] = (32821, 32823, 32824)
+_BILLING_TYPE_ID_SQL: str = "(" + ", ".join(str(x) for x in _BILLING_TYPE_CONCEPT_IDS) + ")"
+_OMOP_TYPE_CONCEPT_COLS: dict[str, str] = {
+    "condition_occurrence": "condition_type_concept_id",
+    "observation": "observation_type_concept_id",
+    "measurement": "measurement_type_concept_id",
+    "procedure_occurrence": "procedure_type_concept_id",
+    "drug_exposure": "drug_type_concept_id",
+    "device_exposure": "device_type_concept_id",
+}
+
 _PARQUET_OMOP_TABLES: tuple[str, ...] = (
     "person",
     "observation_period",
@@ -184,47 +203,73 @@ def _event_union_sql(
     q_schema: str,
     *,
     include_visit_events: bool = True,
+    shift_billing_to_visit_end: bool = False,
     shift_discharge_conditions: bool = False,
 ) -> tuple[str, list[str]]:
     """Build a schema-introspected UNION ALL SQL view across all present OMOP event tables."""
     parts: list[str] = []
     tables_used: list[str] = []
+    eff_shift = bool(shift_billing_to_visit_end or shift_discharge_conditions)
     vcols_shared = _table_columns(con, schema, "visit_occurrence")
-    can_shift_cond = (
-        bool(shift_discharge_conditions)
+    can_shift_billing = (
+        eff_shift
         and "visit_occurrence_id" in vcols_shared
         and ("visit_start_datetime" in vcols_shared or "visit_start_date" in vcols_shared)
         and ("visit_end_datetime" in vcols_shared or "visit_end_date" in vcols_shared)
     )
-    if can_shift_cond:
+    v_subquery = ""
+    v_person_join = ""
+    if can_shift_billing:
         if "visit_start_datetime" in vcols_shared and "visit_start_date" in vcols_shared:
             v_st_expr = (
-                "COALESCE(TRY_CAST(v.visit_start_datetime AS TIMESTAMP), "
-                "TRY_CAST(v.visit_start_date AS TIMESTAMP))"
+                "COALESCE(TRY_CAST(visit_start_datetime AS TIMESTAMP), "
+                "TRY_CAST(visit_start_date AS TIMESTAMP))"
             )
         elif "visit_start_datetime" in vcols_shared:
-            v_st_expr = "TRY_CAST(v.visit_start_datetime AS TIMESTAMP)"
+            v_st_expr = "TRY_CAST(visit_start_datetime AS TIMESTAMP)"
         else:
-            v_st_expr = "TRY_CAST(v.visit_start_date AS TIMESTAMP)"
+            v_st_expr = "TRY_CAST(visit_start_date AS TIMESTAMP)"
 
         if "visit_end_datetime" in vcols_shared and "visit_end_date" in vcols_shared:
             v_ed_expr = (
-                "COALESCE(TRY_CAST(v.visit_end_datetime AS TIMESTAMP), "
-                "TRY_CAST(v.visit_end_date AS TIMESTAMP))"
+                "COALESCE(TRY_CAST(visit_end_datetime AS TIMESTAMP), "
+                "TRY_CAST(visit_end_date AS TIMESTAMP) + INTERVAL 86399 SECOND)"
             )
             v_ed_prec = (
-                "CASE WHEN TRY_CAST(v.visit_end_datetime AS TIMESTAMP) IS NULL THEN 1 ELSE 0 END"
+                "CASE WHEN TRY_CAST(visit_end_datetime AS TIMESTAMP) IS NULL THEN 1 ELSE 0 END"
             )
         elif "visit_end_datetime" in vcols_shared:
-            v_ed_expr = "TRY_CAST(v.visit_end_datetime AS TIMESTAMP)"
+            v_ed_expr = "TRY_CAST(visit_end_datetime AS TIMESTAMP)"
             v_ed_prec = "0"
         else:
-            v_ed_expr = "TRY_CAST(v.visit_end_date AS TIMESTAMP)"
+            v_ed_expr = "TRY_CAST(visit_end_date AS TIMESTAMP) + INTERVAL 86399 SECOND"
             v_ed_prec = "1"
-    else:
-        v_st_expr = ""
-        v_ed_expr = ""
-        v_ed_prec = "0"
+
+        has_v_pid = "person_id" in vcols_shared
+        v_pid_sel = "CAST(person_id AS BIGINT) AS person_id, " if has_v_pid else ""
+        v_part_by = (
+            "CAST(person_id AS BIGINT), CAST(visit_occurrence_id AS BIGINT)"
+            if has_v_pid
+            else "CAST(visit_occurrence_id AS BIGINT)"
+        )
+        v_person_join = "CAST(t.person_id AS BIGINT) = v.person_id AND " if has_v_pid else ""
+        v_pid_where = "AND person_id IS NOT NULL " if has_v_pid else ""
+        v_subquery = (
+            f"SELECT {v_pid_sel}"
+            f"CAST(visit_occurrence_id AS BIGINT) AS visit_occurrence_id, "
+            f"{v_st_expr} AS v_start, "
+            f"{v_ed_expr} AS v_end, "
+            f"{v_ed_prec} AS v_end_prec "
+            f'FROM {q_schema}."visit_occurrence" '
+            f"WHERE visit_occurrence_id IS NOT NULL {v_pid_where}"
+            f"AND ({v_st_expr}) IS NOT NULL "
+            f"AND ({v_ed_expr}) IS NOT NULL "
+            f"AND ({v_ed_expr}) > ({v_st_expr}) "
+            f"QUALIFY ROW_NUMBER() OVER ("
+            f"PARTITION BY {v_part_by} "
+            f"ORDER BY ({v_st_expr}) ASC, ({v_ed_expr}) DESC"
+            f") = 1"
+        )
 
     for tbl, dom, cid_col, d_col, dt_col, num_col, unit_col, vcid_col in _OMOP_EVENT_TABLES:
         cols = _table_columns(con, schema, tbl)
@@ -234,8 +279,12 @@ def _event_union_sql(
         has_d = d_col in cols
         if not has_dt and not has_d:
             continue
+        type_col = _OMOP_TYPE_CONCEPT_COLS.get(tbl)
         do_shift_tbl = (
-            can_shift_cond and tbl == "condition_occurrence" and "visit_occurrence_id" in cols
+            can_shift_billing
+            and type_col is not None
+            and type_col in cols
+            and "visit_occurrence_id" in cols
         )
         p_t = "t." if do_shift_tbl else ""
         if has_dt and has_d:
@@ -252,14 +301,9 @@ def _event_union_sql(
             raw_prec = "1"
 
         if do_shift_tbl:
-            shift_cond = (
-                f"v.visit_occurrence_id IS NOT NULL "
-                f"AND ({raw_ts}) = ({v_st_expr}) "
-                f"AND ({v_ed_expr}) IS NOT NULL "
-                f"AND ({v_ed_expr}) > ({v_st_expr})"
-            )
-            ts_expr = f"CASE WHEN {shift_cond} THEN ({v_ed_expr}) ELSE ({raw_ts}) END"
-            prec_expr = f"CASE WHEN {shift_cond} THEN ({v_ed_prec}) ELSE ({raw_prec}) END"
+            shift_cond = f"v.visit_occurrence_id IS NOT NULL AND ({raw_ts}) = v.v_start"
+            ts_expr = f"CASE WHEN {shift_cond} THEN v.v_end ELSE ({raw_ts}) END"
+            prec_expr = f"CASE WHEN {shift_cond} THEN v.v_end_prec ELSE ({raw_prec}) END"
         else:
             ts_expr = raw_ts
             prec_expr = raw_prec
@@ -296,12 +340,16 @@ def _event_union_sql(
         )
 
         q_tbl = quote_ident(tbl)
-        from_clause = (
-            f'{q_schema}.{q_tbl} t LEFT JOIN {q_schema}."visit_occurrence" v '
-            f"ON CAST(t.visit_occurrence_id AS BIGINT) = CAST(v.visit_occurrence_id AS BIGINT)"
-            if do_shift_tbl
-            else f"{q_schema}.{q_tbl}"
-        )
+        if do_shift_tbl and type_col is not None:
+            q_type_col = quote_ident(type_col)
+            from_clause = (
+                f"{q_schema}.{q_tbl} t LEFT JOIN ({v_subquery}) v "
+                f"ON {v_person_join}"
+                f"TRY_CAST(t.visit_occurrence_id AS BIGINT) = v.visit_occurrence_id "
+                f"AND TRY_CAST(t.{q_type_col} AS BIGINT) IN {_BILLING_TYPE_ID_SQL}"
+            )
+        else:
+            from_clause = f"{q_schema}.{q_tbl}"
         parts.append(
             f"""
             SELECT
@@ -618,6 +666,7 @@ def ingest_omop(
     train_frac: float = 0.70,
     tuning_frac: float = 0.15,
     chunk_subjects: int = 200_000,
+    shift_billing_to_visit_end: bool = False,
     shift_discharge_conditions: bool = False,
 ) -> dict[SplitName, TimelineStore]:
     """Stream an OMOP CDM DuckDB database, Parquet directory, or connection to TimelineStore v2.
@@ -636,9 +685,13 @@ def ingest_omop(
         tuning_frac: Deterministic hash split tuning fraction when ``subject_splits_path`` is None.
         chunk_subjects: Subject batch size for streaming memmap writes (keeps peak RAM <4 GB
             even at 10M patients / 2B events).
-        shift_discharge_conditions: If True, shifts ``condition_occurrence`` events stamped
-            identically to ``visit_start_datetime`` (common inpatient discharge-billing artifact,
-            e.g. MIMIC-IV OMOP) to ``visit_end_datetime`` when ``visit_end > visit_start``.
+        shift_billing_to_visit_end: If True, shifts OMOP billing/discharge records
+            (``*_type_concept_id`` in ``{32821, 32823, 32824}``) stamped identically to
+            ``visit_start_datetime`` across all clinical event tables (including domain-routed
+            ``condition_occurrence``, ``observation``, ``measurement``, and
+            ``procedure_occurrence``) to ``visit_end_datetime`` when ``visit_end > visit_start``,
+            leaving genuine admission-time clinical findings untouched.
+        shift_discharge_conditions: Deprecated alias for ``shift_billing_to_visit_end``.
 
     Returns:
         Dictionary mapping each written split name to its opened ``TimelineStore``.
@@ -869,11 +922,12 @@ def ingest_omop(
         )
 
         # 3. Unified event view + train-only vocab, units, visit_types, and robust numeric stats
+        eff_shift_billing = bool(shift_billing_to_visit_end or shift_discharge_conditions)
         union_sql, tables_used = _event_union_sql(
             con,
             schema,
             q_schema,
-            shift_discharge_conditions=shift_discharge_conditions,
+            shift_billing_to_visit_end=eff_shift_billing,
         )
         con.execute(f"CREATE OR REPLACE TEMP VIEW _all_events AS {union_sql}")
 
@@ -1501,7 +1555,7 @@ def ingest_omop(
                 "has_visits": bool(has_visits),
                 "has_obs_periods": bool(has_op_spans),
                 "has_ontology": bool(has_ontology),
-                "shift_discharge_conditions": bool(shift_discharge_conditions),
+                "shift_billing_to_visit_end": bool(eff_shift_billing),
                 "death_ids": death_ids,
                 "splits": split_counts,
             },

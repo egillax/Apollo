@@ -144,11 +144,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_io.add_argument("--memory-limit", type=str, default=None)
     p_io.add_argument("--temp-dir", type=Path, default=None)
     p_io.add_argument(
+        "--shift-billing-to-visit-end",
         "--shift-discharge-conditions",
+        dest="shift_billing_to_visit_end",
         action="store_true",
         help=(
-            "Shift condition_occurrence rows stamped at visit_start_datetime to "
-            "visit_end_datetime (prevents inpatient discharge-billing leakage)"
+            "Shift OMOP billing/discharge records (type_concept_id in 32821/32823/32824) "
+            "stamped at visit_start_datetime to visit_end_datetime across all clinical "
+            "event tables (prevents discharge-billing leakage without moving clinical findings)"
         ),
     )
 
@@ -448,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
             threads=args.threads,
             memory_limit=args.memory_limit,
             temp_dir=args.temp_dir,
-            shift_discharge_conditions=bool(args.shift_discharge_conditions),
+            shift_billing_to_visit_end=bool(args.shift_billing_to_visit_end),
         )
         print(
             json.dumps(
