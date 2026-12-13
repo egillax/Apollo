@@ -884,9 +884,9 @@ def test_p0_rollout_numeric_stats_multi_unit_mixture() -> None:
     from apollo.modeling.model import _z_to_quantile
 
     probs = quantile_grid_probs("tail_refined")
-    # Unit 1: standard normal scaled x10 (med=100, iqr=10); Unit 2: shifted right-skewed
-    z_grid_1 = np.linspace(-2.0, 2.0, probs.size)
-    z_grid_2 = np.linspace(-1.0, 3.0, probs.size)
+    # Unit 1: Uniform[-2, 2] in z-space (CDF(0)=0.50); Unit 2: Uniform[-1, 3] (CDF(0)=0.25)
+    z_grid_1 = -2.0 + 4.0 * probs
+    z_grid_2 = -1.0 + 4.0 * probs
     ns_df = pl.DataFrame(
         {
             "code_id": [10, 10, 11],
