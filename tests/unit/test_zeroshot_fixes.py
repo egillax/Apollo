@@ -779,3 +779,258 @@ def test_admissible_subinterval_sampling_empirical_q_and_fp32_suffix_min() -> No
     )
     assert c_days.dtype == np.float32 and next_dt.dtype == np.float32
     assert abs(float(next_dt[0, 0]) - 3649.5) < 1e-3
+
+
+def test_p0_val_quintiles_aliases_and_hlgauss_strata() -> None:
+    """v4 val_quintiles=True maps :high->4, :crit_high->5, :normal->3 & partitions HL-Gauss."""
+    import polars as pl
+
+    from apollo.engine.adapt import _resolve_zeroshot_targets
+    from apollo.modeling.objectives.unified_gen_surv import HLGaussNumericHead
+
+    vocab = pl.DataFrame(
+        {
+            "code_id": [0, 1, 2, 3, 4],
+            "canonical_key": ["<PAD>", "<PATIENT>", "<UNK>", "OMOP_DEATH", "OMOP:3016723"],
+            "omop_concept_id": [0, 0, 0, 0, 3016723],
+            "is_numeric": [False, False, False, False, True],
+            "is_death": [False, False, False, True, False],
+        }
+    )
+    spec_v3 = SurvivalTargetSpec(
+        vocab_size=5,
+        target_code_ids=np.array([3], dtype=np.int64),
+        target_tail_ids=np.array([0], dtype=np.int64),
+        is_death_target=np.array([True], dtype=bool),
+        code_to_slot=np.array([-1, -1, -1, 0, -1], dtype=np.int32),
+        lab_to_base_slot=np.full(5, -1, dtype=np.int32),
+        death_ids=(3,),
+        val_quintiles=False,
+    )
+    spec_v4 = SurvivalTargetSpec(
+        vocab_size=5,
+        target_code_ids=np.array([3], dtype=np.int64),
+        target_tail_ids=np.array([0], dtype=np.int64),
+        is_death_target=np.array([True], dtype=bool),
+        code_to_slot=np.array([-1, -1, -1, 0, -1], dtype=np.int32),
+        lab_to_base_slot=np.full(5, -1, dtype=np.int32),
+        death_ids=(3,),
+        val_quintiles=True,
+    )
+
+    # 4-tail v3 backward compatibility
+    assert _resolve_zeroshot_targets(
+        [
+            "omop:3016723:crit_low",
+            "omop:3016723:low",
+            "omop:3016723:high",
+            "omop:3016723:crit_high",
+        ],
+        vocab_size=5,
+        site_vocab=vocab,
+        ckpt_vocab=vocab,
+        code_remap=None,
+        death_ids=[3],
+        surv_spec=spec_v3,
+    ) == [(4, 1), (4, 2), (4, 3), (4, 4)]
+
+    # 5-stratum v4 exact mapping: normal=3, high=4, crit_high=5
+    assert _resolve_zeroshot_targets(
+        [
+            "omop:3016723:crit_low",
+            "omop:3016723:low",
+            "omop:3016723:normal",
+            "omop:3016723:high",
+            "omop:3016723:crit_high",
+        ],
+        vocab_size=5,
+        site_vocab=vocab,
+        ckpt_vocab=vocab,
+        code_remap=None,
+        death_ids=[3],
+        surv_spec=spec_v4,
+    ) == [(4, 1), (4, 2), (4, 3), (4, 4), (4, 5)]
+
+    # 5 disjoint quintile strata partition HL-Gauss probability mass to 1.0 exactly
+    torch.manual_seed(1)
+    head = HLGaussNumericHead(hidden_size=8, n_bins=16, v_min=-3.0, v_max=3.0)
+    h = torch.randn(4, 8)
+    c = torch.randn(4, 8)
+    q_edges = (-1.1, -0.5, 0.5, 1.1)
+    p_sum = torch.zeros(4)
+    for stratum in (1, 2, 3, 4, 5):
+        p_sum = p_sum + head.tail_probability(
+            h, c, tails=[stratum], val_quintiles=True, quintile_u_edges=q_edges
+        )
+    np.testing.assert_allclose(p_sum.numpy(), np.ones(4), atol=1e-5)
+
+    # Excluding interior stratum 3 (normal) keeps samples strictly outside (-0.5, +0.5)
+    u_s, _ = head.sample(
+        torch.zeros(512, 8),
+        torch.zeros(512, 8),
+        exclude_tails=[3],
+        val_quintiles=True,
+        quintile_u_edges=q_edges,
+    )
+    assert not bool(((u_s > -0.5 + 1e-5) & (u_s < 0.5 - 1e-5)).any().item())
+
+
+def test_p0_rollout_numeric_stats_multi_unit_mixture() -> None:
+    """Multi-unit numeric_stats rows pool in standardized z-space without dropping units."""
+    import polars as pl
+
+    from apollo.data.builder import quantile_grid_probs
+    from apollo.engine.adapt import _build_rollout_numeric_stats
+    from apollo.modeling.model import _z_to_quantile
+
+    probs = quantile_grid_probs("tail_refined")
+    # Unit 1: standard normal scaled x10 (med=100, iqr=10); Unit 2: shifted right-skewed
+    z_grid_1 = np.linspace(-2.0, 2.0, probs.size)
+    z_grid_2 = np.linspace(-1.0, 3.0, probs.size)
+    ns_df = pl.DataFrame(
+        {
+            "code_id": [10, 10, 11],
+            "unit_id": [2, 3, 2],
+            "n": [100, 100, 50],
+            "median": [100.0, 5.0, 40.0],
+            "iqr": [10.0, 2.0, 4.0],
+            "q_grid": [
+                (100.0 + 10.0 * z_grid_1).tolist(),
+                (5.0 + 2.0 * z_grid_2).tolist(),
+                (40.0 + 4.0 * z_grid_1).tolist(),
+            ],
+        }
+    )
+    stats, multi_u = _build_rollout_numeric_stats(ns_df)
+    assert multi_u == {10}
+    assert stats[11][0] == 40.0 and stats[11][1] == 4.0
+    # At z=0.0: unit 1 CDF=0.50, unit 2 CDF=0.25 -> equal-weight pooled CDF = 0.375
+    q_mix = _z_to_quantile(10, 0.0, stats)
+    assert abs(q_mix - 0.375) < 0.02
+
+
+def test_p0_query_surv_mixed_death_composite_no_double_count() -> None:
+    """Querying a death-inclusive composite with competing_death=True never double-counts death."""
+    from apollo.modeling.objectives.unified_gen_surv import ApolloQuerySurvHead
+    from apollo.modeling.packing import PackedBatch
+
+    torch.manual_seed(0)
+    edges = (0.0, 1.0, 7.0, 30.0, 365.0)
+    head = ApolloQuerySurvHead(
+        16,
+        vocab_size=8,
+        n_targets=3,
+        time_cond_dim=0,
+        edges_days=edges,
+        n_queries=4,
+        d_q=8,
+        d_v=8,
+        rank=8,
+        open_vocab=False,
+    )
+    with torch.no_grad():
+        head.target_code_ids.copy_(torch.tensor([3, 4, 5], dtype=torch.long))
+        head.target_tail_ids.copy_(torch.tensor([0, 0, 0], dtype=torch.long))
+        head.is_death_target.copy_(torch.tensor([True, False, False], dtype=torch.bool))
+    code_emb = torch.randn(8, 16)
+    h = torch.randn(1, 2, 16)
+    batch = PackedBatch(
+        code=torch.tensor([[1, 4]], dtype=torch.long),
+        num_q=torch.zeros(1, 2),
+        num_z=torch.zeros(1, 2),
+        has_num=torch.zeros(1, 2),
+        age_yrs=torch.tensor([[50.0, 50.0]]),
+        dt_min=torch.tensor([[0.0, 60.0]]),
+        time_min=torch.tensor([[0.0, 60.0]]),
+        position_ids=torch.tensor([[0, 1]], dtype=torch.long),
+        ts_pos_id=torch.tensor([[0, 1]], dtype=torch.long),
+        is_prefix=torch.tensor([[True, False]]),
+        doc_id=torch.tensor([0, 0], dtype=torch.long),
+        cu_seqlens=torch.tensor([0, 2], dtype=torch.long),
+        last_idx=torch.tensor([1], dtype=torch.long),
+        recency_min=torch.tensor([60.0, 0.0]),
+        row_indices=torch.tensor([0], dtype=torch.long),
+        patient_feats=torch.zeros(1, 5),
+        pred_gap_min=torch.tensor([0.0]),
+        pred_age_yrs=torch.tensor([50.0]),
+    )
+    p_comp = head.predict_risk(
+        h, None, batch, code_emb, 30.0, competing_death=True, target_pairs=[(4, 0), (3, 0)]
+    )
+    p_net = head.predict_risk(
+        h, None, batch, code_emb, 30.0, competing_death=False, target_pairs=[(4, 0), (3, 0)]
+    )
+    np.testing.assert_allclose(p_comp.numpy(), p_net.numpy(), rtol=1e-6, atol=1e-6)
+
+
+def test_p0_cached_prompt_probe_respects_min_batch_patients(tmp_path: Path) -> None:
+    """Cached PromptProbe accumulates across min_batch_patients to match planned step budget."""
+    import json
+
+    from apollo.recipes import UnifiedV4
+
+    db_path = build_synthetic_omop(tmp_path / "syn.duckdb", n_subjects=48, seed=7)
+    stores = ingest_omop(db_path, tmp_path / "store", train_frac=0.6, tuning_frac=0.2)
+    recipe = UnifiedV4(size="tiny", backbone="causal_transformer", compile_flex=False)
+    ckpt = apollo.pretrain(
+        tmp_path / "store",
+        recipe=recipe,
+        pretrain_spec=PretrainSpec(
+            max_seq_len=64,
+            pack_tokens=256,
+            target_tokens=8000,
+            warmup_steps=2,
+            eval_every=20,
+            val_batches=2,
+            num_workers=0,
+            compile_flex=False,
+        ),
+        out_dir=tmp_path / "pt",
+    )
+    # Build tiny binary cohort from train/tuning/held_out subjects
+    import polars as pl
+
+    lbl_dir = tmp_path / "labels"
+    lbl_dir.mkdir()
+    for sp, st in stores.items():
+        rows = []
+        for i in range(st.n_subjects):
+            s0, s1 = int(st.offsets[i]), int(st.offsets[i + 1])
+            t_s = int(st.times_sec[s1 - 1]) if s1 > s0 else 1_600_000_000
+            rows.append(
+                {
+                    "subject_id": int(st.subject_ids[i]),
+                    "prediction_time": pl.Series([t_s * 1_000_000]).cast(pl.Datetime("us"))[0],
+                    "boolean_value": bool(i % 2 == 0),
+                }
+            )
+        pl.DataFrame(rows).write_parquet(lbl_dir / f"{sp}.parquet")
+
+    cohort = TaskCohort.from_meds(lbl_dir, stores, task_type="binary", max_seq_len=64)
+    out_ad = tmp_path / "adapt_pp"
+    apollo.adapt(
+        ckpt,
+        stores,
+        cohort,
+        adapt_spec=AdaptSpec(
+            task_type="binary",
+            mode="ep_probe",
+            readout="prompt_probe",
+            max_seq_len=64,
+            pack_tokens=128,
+            min_batch_patients=12,
+            probe_epochs=3,
+            probe_max_steps=100,
+            num_workers=0,
+            compile_flex=False,
+        ),
+        out_dir=out_ad,
+    )
+    logs = [
+        json.loads(ln)
+        for ln in (out_ad / "ep_probe" / "progress.jsonl").read_text().splitlines()
+        if ln.strip()
+    ]
+    assert len(logs) >= 3
+    # Every epoch must finish cleanly at integer epoch >= 3.0 (not truncated at epoch ~1.0)
+    assert max(float(r["epoch"]) for r in logs) >= 3.0 - 1e-6

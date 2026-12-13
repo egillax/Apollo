@@ -130,6 +130,81 @@ class HLGaussNumericHead(nn.Module):
         u_hi = min(hi_u_cands) if hi_u_cands else None
         return u_lo, u_hi
 
+    @staticmethod
+    def _gaussian_q_to_u(q_val: float) -> float:
+        z = float(
+            torch.erfinv(torch.tensor(max(-0.999999, min(0.999999, 2.0 * q_val - 1.0)))).item()
+            * math.sqrt(2.0)
+            / 1.349
+        )
+        return math.asinh(z)
+
+    @classmethod
+    def _resolve_quintile_u_edges(
+        cls, quintile_u_edges: tuple[float, float, float, float] | None
+    ) -> tuple[float, float, float, float]:
+        if quintile_u_edges is not None and len(quintile_u_edges) == 4:
+            vals = tuple(float(x) for x in quintile_u_edges)
+            if all(math.isfinite(x) for x in vals):
+                return (vals[0], vals[1], vals[2], vals[3])
+        return (
+            cls._gaussian_q_to_u(0.10),
+            cls._gaussian_q_to_u(0.25),
+            cls._gaussian_q_to_u(0.75),
+            cls._gaussian_q_to_u(0.90),
+        )
+
+    def _tail_intervals(
+        self,
+        *,
+        tails: Sequence[int],
+        crit_z_thresh: float = 2.5,
+        low_q_thresh: float = 0.10,
+        high_q_thresh: float = 0.90,
+        low_q_u_override: float | None = None,
+        high_q_u_override: float | None = None,
+        val_quintiles: bool = False,
+        quintile_u_edges: tuple[float, float, float, float] | None = None,
+    ) -> list[tuple[float, float]]:
+        """Return sorted disjoint ``(lo, hi)`` intervals in ``u = asinh(z)`` space for ``tails``."""
+        t_set = {int(t) for t in tails}
+        if not t_set:
+            return []
+        if val_quintiles:
+            u10, u25, u75, u90 = self._resolve_quintile_u_edges(quintile_u_edges)
+            strata: dict[int, tuple[float, float]] = {
+                1: (-float("inf"), u10),
+                2: (u10, u25),
+                3: (u25, u75),
+                4: (u75, u90),
+                5: (u90, float("inf")),
+            }
+            raw_ivs = [strata[t] for t in sorted(t_set) if t in strata]
+        else:
+            u_lo, u_hi = self._tail_u_cutoffs(
+                tails=tails,
+                crit_z_thresh=crit_z_thresh,
+                low_q_thresh=low_q_thresh,
+                high_q_thresh=high_q_thresh,
+                low_q_u_override=low_q_u_override,
+                high_q_u_override=high_q_u_override,
+            )
+            raw_ivs = []
+            if u_lo is not None:
+                raw_ivs.append((-float("inf"), u_lo))
+            if u_hi is not None:
+                raw_ivs.append((u_hi, float("inf")))
+        # Merge overlapping or touching intervals so overlap sums stay exact without double-count
+        merged: list[tuple[float, float]] = []
+        for lo, hi in sorted(raw_ivs):
+            if hi <= lo:
+                continue
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        return merged
+
     def _tail_bin_fractions(
         self,
         *,
@@ -139,30 +214,36 @@ class HLGaussNumericHead(nn.Module):
         high_q_thresh: float = 0.90,
         low_q_u_override: float | None = None,
         high_q_u_override: float | None = None,
+        val_quintiles: bool = False,
+        quintile_u_edges: tuple[float, float, float, float] | None = None,
     ) -> torch.Tensor:
         """Return per-bin overlap fraction ``[n_bins]`` in ``[0, 1]`` for the union of ``tails``."""
         edges = self.edges.float()
         e_lo = edges[:-1]
         e_hi = edges[1:]
         frac = torch.zeros_like(e_lo)
-        u_lo, u_hi = self._tail_u_cutoffs(
+        ivs = self._tail_intervals(
             tails=tails,
             crit_z_thresh=crit_z_thresh,
             low_q_thresh=low_q_thresh,
             high_q_thresh=high_q_thresh,
             low_q_u_override=low_q_u_override,
             high_q_u_override=high_q_u_override,
+            val_quintiles=val_quintiles,
+            quintile_u_edges=quintile_u_edges,
         )
-        if u_lo is not None:
-            frac = frac + (
-                (torch.minimum(e_hi, torch.tensor(u_lo, device=edges.device)) - e_lo)
-                / self.bin_width
-            ).clamp(0.0, 1.0)
-        if u_hi is not None:
-            frac = frac + (
-                (e_hi - torch.maximum(e_lo, torch.tensor(u_hi, device=edges.device)))
-                / self.bin_width
-            ).clamp(0.0, 1.0)
+        for lo, hi in ivs:
+            a = (
+                torch.maximum(e_lo, torch.tensor(lo, device=edges.device))
+                if math.isfinite(lo)
+                else e_lo
+            )
+            b = (
+                torch.minimum(e_hi, torch.tensor(hi, device=edges.device))
+                if math.isfinite(hi)
+                else e_hi
+            )
+            frac = frac + ((b - a) / self.bin_width).clamp(0.0, 1.0)
         return frac.clamp(0.0, 1.0)
 
     @torch.no_grad()
@@ -178,12 +259,14 @@ class HLGaussNumericHead(nn.Module):
         high_q_thresh: float = 0.90,
         low_q_u_override: float | None = None,
         high_q_u_override: float | None = None,
+        val_quintiles: bool = False,
+        quintile_u_edges: tuple[float, float, float, float] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample ``(u, z_rob = sinh(u))`` conditioned on ``(h_last, concept_emb)``.
 
         When ``exclude_tails`` is provided, samples from the exact conditional non-tail
-        distribution strictly over the admissible subinterval of each partially excluded bin
-        (used by exact survival-weighted Rao-Blackwellized rollouts).
+        distribution strictly over the admissible subintervals of every bin (used by exact
+        survival-weighted Rao-Blackwellized rollouts for both 4-tail and 5-stratum quintiles).
         """
         first_lin = self.proj[0]
         assert isinstance(first_lin, nn.Linear)
@@ -194,37 +277,55 @@ class HLGaussNumericHead(nn.Module):
         if exclude_tails:
             e_lo = edges[:-1]
             e_hi = edges[1:]
-            u_lo, u_hi = self._tail_u_cutoffs(
+            excl_ivs = self._tail_intervals(
                 tails=exclude_tails,
                 crit_z_thresh=crit_z_thresh,
                 low_q_thresh=low_q_thresh,
                 high_q_thresh=high_q_thresh,
                 low_q_u_override=low_q_u_override,
                 high_q_u_override=high_q_u_override,
+                val_quintiles=val_quintiles,
+                quintile_u_edges=quintile_u_edges,
             )
-            adj_lo = (
-                torch.maximum(e_lo, torch.tensor(u_lo, device=edges.device))
-                if u_lo is not None
-                else e_lo
-            )
-            adj_hi = (
-                torch.minimum(e_hi, torch.tensor(u_hi, device=edges.device))
-                if u_hi is not None
-                else e_hi
-            )
-            adj_width = (adj_hi - adj_lo).clamp(min=0.0)
-            keep_frac = (adj_width / self.bin_width).clamp(0.0, 1.0)
-            w_probs = probs * keep_frac.unsqueeze(0)
-            denom = w_probs.sum(dim=-1, keepdim=True)
-            has_mass = denom.squeeze(-1) > 1e-12
-            safe_probs = torch.where(denom > 1e-12, w_probs / denom.clamp(min=1e-12), probs)
-            bin_idx = torch.multinomial(safe_probs, num_samples=1).squeeze(-1)
-            lo_full = edges[bin_idx]
-            u_full = lo_full + torch.rand_like(lo_full) * self.bin_width
-            lo_adm = adj_lo[bin_idx]
-            u_adm = lo_adm + torch.rand_like(lo_adm) * adj_width[bin_idx]
-            u = torch.where(has_mass, u_adm, u_full)
-            return u, torch.sinh(u)
+            # Complement of excluded intervals on [v_min, v_max]
+            keep_ivs: list[tuple[float, float]] = []
+            cur = float(self.v_min)
+            hi_lim = float(self.v_max)
+            for lo, hi in excl_ivs:
+                if lo > cur:
+                    keep_ivs.append((cur, min(lo, hi_lim)))
+                cur = max(cur, hi)
+                if cur >= hi_lim:
+                    break
+            if cur < hi_lim:
+                keep_ivs.append((cur, hi_lim))
+
+            if keep_ivs:
+                sub_lo_parts: list[torch.Tensor] = []
+                sub_w_parts: list[torch.Tensor] = []
+                for k_lo, k_hi in keep_ivs:
+                    a = torch.maximum(e_lo, torch.tensor(k_lo, device=edges.device))
+                    b = torch.minimum(e_hi, torch.tensor(k_hi, device=edges.device))
+                    sub_lo_parts.append(a)
+                    sub_w_parts.append((b - a).clamp(min=0.0))
+                sub_lo = torch.cat(sub_lo_parts, dim=0)  # [M_sub]
+                sub_w = torch.cat(sub_w_parts, dim=0)  # [M_sub]
+                sub_frac = (sub_w / self.bin_width).clamp(0.0, 1.0)
+                probs_rep = probs.repeat(1, len(keep_ivs))
+                w_probs = probs_rep * sub_frac.unsqueeze(0)
+                denom = w_probs.sum(dim=-1, keepdim=True)
+                has_mass = denom.squeeze(-1) > 1e-12
+                safe_w = torch.where(
+                    denom > 1e-12,
+                    w_probs / denom.clamp(min=1e-12),
+                    torch.full_like(w_probs, 1.0 / float(w_probs.shape[-1])),
+                )
+                sub_idx = torch.multinomial(safe_w, num_samples=1).squeeze(-1)
+                u_adm = sub_lo[sub_idx] + torch.rand_like(sub_lo[sub_idx]) * sub_w[sub_idx]
+                bin_full = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                u_full = edges[bin_full] + torch.rand_like(edges[bin_full]) * self.bin_width
+                u = torch.where(has_mass, u_adm, u_full)
+                return u, torch.sinh(u)
         bin_idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
         lo = edges[bin_idx]
         u = lo + torch.rand_like(lo) * self.bin_width
@@ -243,14 +344,15 @@ class HLGaussNumericHead(nn.Module):
         high_q_thresh: float = 0.90,
         low_q_u_override: float | None = None,
         high_q_u_override: float | None = None,
+        val_quintiles: bool = False,
+        quintile_u_edges: tuple[float, float, float, float] | None = None,
     ) -> torch.Tensor:
         """Exact piecewise-uniform tail probability ``P(value in union(tails) | h_last, code)``.
 
         Tail IDs follow ``SurvivalTargetSpec`` conventions:
-          ``1`` = critical low (``z <= -crit_z_thresh``),
-          ``2`` = low (``q <= low_q_thresh``),
-          ``3`` = high (``q >= high_q_thresh``),
-          ``4`` = critical high (``z >= +crit_z_thresh``).
+          - 4-tail (``val_quintiles=False``): ``1``=crit_low, ``2``=low, ``3``=high, ``4``=crit_high
+          - 5-stratum (``val_quintiles=True``): ``1``=[0,0.10), ``2``=[0.10,0.25),
+            ``3``=[0.25,0.75) normal, ``4``=[0.75,0.90) high, ``5``=[0.90,1.0] crit_high.
         """
         if not tails:
             return torch.zeros(h_last.shape[0], device=h_last.device, dtype=torch.float32)
@@ -266,6 +368,8 @@ class HLGaussNumericHead(nn.Module):
             high_q_thresh=high_q_thresh,
             low_q_u_override=low_q_u_override,
             high_q_u_override=high_q_u_override,
+            val_quintiles=val_quintiles,
+            quintile_u_edges=quintile_u_edges,
         )
         return (probs * frac.unsqueeze(0)).sum(dim=-1).clamp(0.0, 1.0)
 
@@ -1166,30 +1270,41 @@ class ApolloQuerySurvHead(nn.Module):
             q_base_t = torch.stack(q_bases, dim=0)
             lam_q = torch.exp(self.score_queries_from_u(u_proj, o_ctx_n, q_emb_t, q_base_t))
             if competing_death and bool(self.is_death_target.any().item()):
-                d_slots = torch.nonzero(self.is_death_target, as_tuple=False).squeeze(-1)
-                e_d = (
-                    code_emb_weight[self.target_code_ids[d_slots]].float()
-                    + self.tail_emb(self.target_tail_ids[d_slots]).float()
-                )
-                b_d = self.bias[d_slots].float()
-                lam_d = torch.exp(self.score_queries_from_u(u_proj, o_ctx_n, e_d, b_d))
-                lam_all = torch.cat([lam_q, lam_d], dim=1)
-                is_d_all = torch.cat(
-                    [
-                        torch.zeros(lam_q.shape[1], dtype=torch.bool, device=dev),
-                        torch.ones(lam_d.shape[1], dtype=torch.bool, device=dev),
-                    ],
-                    dim=0,
-                )
-                return pe_hazards_to_risk(
-                    lam_all,
-                    self.edges,
-                    horizon_days=horizon_days,
-                    pred_gap_days=None,
-                    competing_death=True,
-                    is_death_target=is_d_all,
-                    target_slots=list(range(lam_q.shape[1])),
-                )
+                # Exclude any death code already queried inside target_pairs (tail=0) so composite
+                # death-inclusive endpoints (e.g. MACE = MI + stroke + death) never double-count
+                # death as both endpoint and competing risk.
+                queried_plain_cids = {int(cid) for cid, tid in target_pairs if int(tid) == 0}
+                d_slots_raw = torch.nonzero(self.is_death_target, as_tuple=False).reshape(-1)
+                d_slots_keep = [
+                    int(s)
+                    for s in d_slots_raw.detach().cpu().tolist()
+                    if int(self.target_code_ids[int(s)].item()) not in queried_plain_cids
+                ]
+                if d_slots_keep:
+                    d_slots = torch.tensor(d_slots_keep, device=dev, dtype=torch.long)
+                    e_d = (
+                        code_emb_weight[self.target_code_ids[d_slots]].float()
+                        + self.tail_emb(self.target_tail_ids[d_slots]).float()
+                    )
+                    b_d = self.bias[d_slots].float()
+                    lam_d = torch.exp(self.score_queries_from_u(u_proj, o_ctx_n, e_d, b_d))
+                    lam_all = torch.cat([lam_q, lam_d], dim=1)
+                    is_d_all = torch.cat(
+                        [
+                            torch.zeros(lam_q.shape[1], dtype=torch.bool, device=dev),
+                            torch.ones(lam_d.shape[1], dtype=torch.bool, device=dev),
+                        ],
+                        dim=0,
+                    )
+                    return pe_hazards_to_risk(
+                        lam_all,
+                        self.edges,
+                        horizon_days=horizon_days,
+                        pred_gap_days=None,
+                        competing_death=True,
+                        is_death_target=is_d_all,
+                        target_slots=list(range(lam_q.shape[1])),
+                    )
             return pe_hazards_to_risk(
                 lam_q,
                 self.edges,

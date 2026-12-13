@@ -6,6 +6,7 @@ import functools
 import json
 import math
 import time
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +36,7 @@ from apollo._kernels.ipcw import (
 from apollo._kernels.visits import CehrGptTokenLayout
 from apollo.core.errors import DataError, SpecError, TrainingError
 from apollo.core.specs import AdaptSpec, SplitName
+from apollo.data.builder import quantile_grid_probs
 from apollo.data.cohorts import TaskCohort
 from apollo.data.store import (
     SurvivalTargetSpec,
@@ -453,6 +455,7 @@ def predict_all(
 _predict_all = predict_all
 
 
+# 4-tail mapping (val_quintiles=False: UnifiedV2 / UnifiedV3)
 _LAB_TAIL_ALIASES: dict[str, int] = {
     "crit_low": 1,
     "very_low": 1,
@@ -465,6 +468,85 @@ _LAB_TAIL_ALIASES: dict[str, int] = {
     "very_high": 4,
     "tail4": 4,
 }
+
+# 5-stratum disjoint clinical quintile mapping (val_quintiles=True: UnifiedV4 / ApolloQuerySurv):
+#   1 = [0.00, 0.10) crit_low, 2 = [0.10, 0.25) low, 3 = [0.25, 0.75) normal,
+#   4 = [0.75, 0.90) high,     5 = [0.90, 1.00] crit_high.
+_LAB_QUINTILE_ALIASES: dict[str, int] = {
+    "crit_low": 1,
+    "very_low": 1,
+    "q1": 1,
+    "tail1": 1,
+    "low": 2,
+    "q2": 2,
+    "tail2": 2,
+    "normal": 3,
+    "q3": 3,
+    "tail3": 3,
+    "high": 4,
+    "q4": 4,
+    "tail4": 4,
+    "crit_high": 5,
+    "very_high": 5,
+    "q5": 5,
+    "tail5": 5,
+}
+
+
+def _build_rollout_numeric_stats(
+    ns_df: pl.DataFrame | None,
+) -> tuple[dict[int, tuple[float, float, NDArray[np.float64]]], set[int]]:
+    """Build standardized rollout quantile tables pooled across all units per ``code_id``.
+
+    Single-unit concepts keep their exact ``(median, iqr, q_grid)``. Multi-unit concepts compute
+    the exact count-weighted mixture CDF in unitless robust ``z = (x - median) / iqr`` space so
+    no unit stratum is silently discarded; also returns the set of multi-unit ``code_id``s.
+    """
+    out: dict[int, tuple[float, float, NDArray[np.float64]]] = {}
+    multi_unit_codes: set[int] = set()
+    if (
+        ns_df is None
+        or ns_df.height == 0
+        or not {"code_id", "median", "iqr", "q_grid"}.issubset(ns_df.columns)
+    ):
+        return out, multi_unit_codes
+
+    has_n = "n" in ns_df.columns
+    grouped: dict[int, list[tuple[float, float, float, NDArray[np.float64]]]] = {}
+    for row in ns_df.iter_rows(named=True):
+        if row["q_grid"] is None:
+            continue
+        cid = int(row["code_id"])
+        med = float(row["median"])
+        iqr = float(row["iqr"])
+        qg = np.asarray(row["q_grid"], dtype=np.float64)
+        cnt = float(row["n"]) if (has_n and row["n"] is not None and float(row["n"]) > 0) else 1.0
+        if qg.size >= 2 and math.isfinite(med) and math.isfinite(iqr) and iqr > 0.0:
+            grouped.setdefault(cid, []).append((cnt, med, iqr, qg))
+
+    target_probs = quantile_grid_probs("tail_refined")
+    for cid, entries in grouped.items():
+        if len(entries) == 1:
+            _, med, iqr, qg = entries[0]
+            out[cid] = (med, iqr, qg)
+            continue
+        multi_unit_codes.add(cid)
+        z_grids: list[tuple[float, NDArray[np.float64], NDArray[np.float64]]] = []
+        tot_n = 0.0
+        for cnt, med, iqr, qg in entries:
+            p_u = quantile_grid_probs("tail_refined" if qg.size == 33 else "uniform21")
+            if p_u.size != qg.size:
+                p_u = np.linspace(0.0, 1.0, qg.size, dtype=np.float64)
+            z_u = (qg - med) / iqr
+            z_grids.append((cnt, z_u, p_u))
+            tot_n += cnt
+        z_knots = np.unique(np.concatenate([zg for _, zg, _ in z_grids]))
+        f_mix = np.zeros_like(z_knots, dtype=np.float64)
+        for cnt, z_u, p_u in z_grids:
+            f_mix += (cnt / max(1e-12, tot_n)) * np.interp(z_knots, z_u, p_u)
+        z_mix = np.interp(target_probs, f_mix, z_knots)
+        out[cid] = (0.0, 1.0, z_mix)
+    return out, multi_unit_codes
 
 
 def _vocab_lookup_maps(
@@ -573,6 +655,11 @@ def _resolve_zeroshot_targets(
         return out
 
     has_omop_vocab = bool(ckpt_omop) or bool(site_omop)
+    tail_aliases = (
+        _LAB_QUINTILE_ALIASES
+        if (surv_spec is not None and surv_spec.val_quintiles)
+        else _LAB_TAIL_ALIASES
+    )
     resolved: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
     for raw in raw_targets:
@@ -598,7 +685,7 @@ def _resolve_zeroshot_targets(
         # Only strip a lab-tail suffix when the full raw string is not itself a verbatim vocab key
         if s not in ckpt_keys and s not in site_keys and ":" in s:
             base_part, maybe_tail = s.rsplit(":", 1)
-            t_alias = _LAB_TAIL_ALIASES.get(maybe_tail.strip().lower())
+            t_alias = tail_aliases.get(maybe_tail.strip().lower())
             if t_alias is not None:
                 tail_id = t_alias
                 s = base_part.strip()
@@ -747,11 +834,16 @@ def _predict_zeroshot_probs(
     probs = np.zeros(n, dtype=np.float64)
     if not targets:
         raise SpecError("Zero-shot prediction requires at least one resolved target")
+    use_val_quintiles = bool(surv_spec.val_quintiles) if surv_spec is not None else False
+    valid_tails = (1, 2, 3, 4, 5) if use_val_quintiles else (1, 2, 3, 4)
     code_targets = sorted({int(c) for c, t in targets if int(t) == 0})
-    lab_tail_targets = sorted({(int(c), int(t)) for c, t in targets if int(t) in (1, 2, 3, 4)})
+    lab_tail_targets = sorted({(int(c), int(t)) for c, t in targets if int(t) in valid_tails})
     all_target_codes = sorted({int(c) for c, _ in targets})
+    code_target_set = set(code_targets)
+    non_target_death_ids = [int(d) for d in death_ids if int(d) not in code_target_set]
     meta: dict[str, Any] = {
         "resolved_targets": [{"code_id": int(c), "tail_id": int(t)} for c, t in targets],
+        "val_quintiles": use_val_quintiles,
     }
 
     # Resolve effective method per recipe and fail closed on invalid combinations
@@ -777,7 +869,9 @@ def _predict_zeroshot_probs(
         tok_to_dt = None
         gap_tok_ids: list[int] | None = None
         ve_tok_id: int | None = None
-        stop_ids_set: set[int] = set(death_ids) if (not target_is_death and death_ids) else set()
+        stop_ids_set: set[int] = (
+            set(non_target_death_ids) if (not target_is_death and non_target_death_ids) else set()
+        )
         if model.spec.recipe_name == "cehr_gpt":
             c_lay = CehrGptTokenLayout(
                 base_vocab_size=base_v, granularity=model.spec.cehrgpt_att_granularity
@@ -827,7 +921,7 @@ def _predict_zeroshot_probs(
             meta["rollout_coverage_mean"] = 1.0
             return probs, meta
         # Always absorb non-target terminal death on generative rollouts (binary & competing_risk)
-        stop_ids = death_ids if (not target_is_death and death_ids) else None
+        stop_ids = non_target_death_ids if (not target_is_death and non_target_death_ids) else None
         items = [ds[i] for i in range(n)]
         crit_z = float(surv_spec.crit_z_thresh) if surv_spec is not None else 2.5
         low_q = float(surv_spec.low_q_thresh) if surv_spec is not None else 0.10
@@ -848,6 +942,7 @@ def _predict_zeroshot_probs(
             crit_z_thresh=crit_z,
             low_q_thresh=low_q,
             high_q_thresh=high_q,
+            val_quintiles=use_val_quintiles,
         )
         meta["rollout_coverage_mean"] = float(cov_arr.mean())
         return p_arr, meta
@@ -877,6 +972,18 @@ def _predict_zeroshot_probs(
             meta["open_vocab_targets"] = [
                 {"code_id": int(c), "tail_id": int(t)} for c, t in unmatched
             ]
+            untrained_lab_tails = [
+                {"code_id": int(c), "tail_id": int(t)} for c, t in unmatched if int(t) > 0
+            ]
+            if untrained_lab_tails:
+                meta["untrained_lab_tail_targets"] = untrained_lab_tails
+                warnings.warn(
+                    f"ApolloQuerySurv open-vocab tail training only supervises tail_id=0; "
+                    f"non-core lab-tail queries {untrained_lab_tails} extrapolate from the "
+                    f"code-level baseline hazard.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             meta["zeroshot_method_used"] = "query_surv"
         else:
             if not surv_slots or unmatched:
@@ -1523,13 +1630,13 @@ def run_adapt(
             surv_spec=surv_spec,
         )
         death_set = set(death_ids)
-        # Use competing-death CIF on competing-risk tasks unless the target itself is death
-        target_is_death = bool(death_set) and all(
+        # If any queried target component is death itself (including death-inclusive composites
+        # like MACE = MI + stroke + death), death cannot simultaneously act as a competing event.
+        target_is_death = bool(death_set) and any(
             tail == 0 and cid in death_set for cid, tail in resolved_targets
         )
         use_competing_death = (spec.task_type == "competing_risk") and (not target_is_death)
         allowed_vocab = _build_allowed_vocab_mask(model, ckpt_vocab)
-        rollout_num_stats: dict[int, tuple[float, float, NDArray[np.float64]]] = {}
         ckpt_ns_fp = Path(ckpt_dir) / "numeric_stats.parquet"
         ns_df_src: pl.DataFrame | None = None
         if ckpt_ns_fp.exists():
@@ -1539,22 +1646,10 @@ def run_adapt(
                 ns_df_src = None
         if ns_df_src is None and code_remap is None:
             ns_df_src = stores["train"].numeric_stats_df
-        if (
-            ns_df_src is not None
-            and ns_df_src.height > 0
-            and {"code_id", "median", "iqr", "q_grid"}.issubset(ns_df_src.columns)
-        ):
-            ns_sorted = (
-                ns_df_src.sort("n", descending=True) if "n" in ns_df_src.columns else ns_df_src
-            )
-            for row in ns_sorted.iter_rows(named=True):
-                cid = int(row["code_id"])
-                if cid not in rollout_num_stats and row["q_grid"] is not None:
-                    rollout_num_stats[cid] = (
-                        float(row["median"]),
-                        float(row["iqr"]),
-                        np.asarray(row["q_grid"], dtype=np.float64),
-                    )
+        rollout_num_stats, multi_unit_codes = _build_rollout_numeric_stats(ns_df_src)
+        queried_multi_unit = sorted(
+            {int(c) for c, t in resolved_targets if int(t) > 0 and int(c) in multi_unit_codes}
+        )
 
         p_tu, zs_meta_tu = _predict_zeroshot_probs(
             model,
@@ -1603,6 +1698,8 @@ def run_adapt(
         }
         if "rollout_coverage_mean" in zs_meta_tu:
             extra_zs["tuning_rollout_coverage_mean"] = zs_meta_tu["rollout_coverage_mean"]
+        if queried_multi_unit:
+            extra_zs["multi_unit_rollout_codes"] = queried_multi_unit
         if spec.task_type == "competing_risk":
             return {
                 "zeroshot": evaluate_and_save_competing_risk_probs(
@@ -1712,6 +1809,21 @@ def run_adapt(
             f"[WARMSTART] Initialized StructuredNullKeyEP from pretrained ApolloQuerySurvHead "
             f"(K={spec.n_queries}, d_q={spec.attn_dq}, d_v={spec.attn_dv})",
             flush=True,
+        )
+    elif (
+        readout_kind == "structured_ep"
+        and spec.warmstart_ep
+        and isinstance(getattr(model, "surv_head", None), ApolloQuerySurvHead)
+    ):
+        qs_w = getattr(model, "surv_head")
+        assert isinstance(qs_w, ApolloQuerySurvHead)
+        warnings.warn(
+            f"warmstart_ep=True skipped for readout='structured_ep': requested "
+            f"(K={spec.n_queries}, d_q={spec.attn_dq}, d_v={spec.attn_dv}) does not match "
+            f"pretrained ApolloQuerySurvHead (K={qs_w.pooler.n_queries}, "
+            f"d_q={qs_w.pooler.d_q}, d_v={qs_w.pooler.d_v}).",
+            UserWarning,
+            stacklevel=2,
         )
 
     y_tr_t = torch.from_numpy(cohort["train"].labels.astype(np.float32)).to(dev)
@@ -2187,9 +2299,48 @@ def run_adapt(
 
             for ep in range(1, ap_epochs + 1):
                 ap_sampler.set_epoch(1000 + ep)
-                cur_ep_steps = max(1, len(ap_sampler))
+                cur_micro = max(1, len(ap_sampler))
+                cur_ep_steps = _count_opt_steps_per_epoch(ap_sampler._batches, ap_min_bp)
                 prompt_head.train()
+                opt_a.zero_grad(set_to_none=True)
+                ap_acc_patients = 0
+                ap_opt_step = 0
                 for b_idx, row_idx_list in enumerate(ap_sampler, start=1):
+                    ridx_cpu = torch.tensor(row_idx_list, dtype=torch.long)
+                    ridx_dev = ridx_cpu.to(dev)
+                    r_src = ridx_dev if u_tr_dev.device.type == dev.type else ridx_cpu
+                    ub = u_tr_dev[r_src].to(dev, non_blocking=True)
+                    ob = o_tr_dev[r_src].to(dev, non_blocking=True)
+                    eta = qs.score_queries_from_u(ub, ob, prompt_head.prompt_emb, zeros_base)[
+                        :, 0, :
+                    ]
+                    raw_l = prompt_head.bin_mix(eta.float()).float()
+                    logits = (
+                        raw_l.squeeze(-1)
+                        if clf.task_type == "binary"
+                        else raw_l.view(-1, 2, clf.n_surv_bins)
+                    )
+                    n_b = int(ridx_dev.numel())
+                    if ap_min_bp > 0:
+                        loss_sum_p = train_loss(logits, ridx_dev, reduction="sum")
+                        ap_tr_loss_t = ap_tr_loss_t + loss_sum_p.detach().double()
+                        ap_tr_n += n_b
+                        (loss_sum_p / float(ap_min_bp)).backward()
+                        ap_acc_patients += n_b
+                        if ap_acc_patients < ap_min_bp and b_idx < cur_micro:
+                            continue
+                        p_scale = float(ap_min_bp) / float(max(1, ap_acc_patients))
+                        if abs(p_scale - 1.0) > 1e-6:
+                            for p in head_params:
+                                if p.grad is not None:
+                                    p.grad.mul_(p_scale)
+                        ap_acc_patients = 0
+                    else:
+                        loss = train_loss(logits, ridx_dev, reduction="mean")
+                        ap_tr_loss_t = ap_tr_loss_t + loss.detach().double() * float(n_b)
+                        ap_tr_n += n_b
+                        loss.backward()
+
                     mult = (
                         (ap_step + 1) / ap_warm
                         if ap_step < ap_warm
@@ -2205,34 +2356,16 @@ def run_adapt(
                     )
                     for pg in opt_a.param_groups:
                         pg["lr"] = pg["base_lr"] * mult
-                    ridx_cpu = torch.tensor(row_idx_list, dtype=torch.long)
-                    ridx_dev = ridx_cpu.to(dev)
-                    r_src = ridx_dev if u_tr_dev.device.type == dev.type else ridx_cpu
-                    ub = u_tr_dev[r_src].to(dev, non_blocking=True)
-                    ob = o_tr_dev[r_src].to(dev, non_blocking=True)
-                    opt_a.zero_grad(set_to_none=True)
-                    eta = qs.score_queries_from_u(ub, ob, prompt_head.prompt_emb, zeros_base)[
-                        :, 0, :
-                    ]
-                    raw_l = prompt_head.bin_mix(eta.float()).float()
-                    logits = (
-                        raw_l.squeeze(-1)
-                        if clf.task_type == "binary"
-                        else raw_l.view(-1, 2, clf.n_surv_bins)
-                    )
-                    loss = train_loss(logits, ridx_dev)
-                    n_b = int(ridx_dev.numel())
-                    ap_tr_loss_t = ap_tr_loss_t + loss.detach().double() * float(n_b)
-                    ap_tr_n += n_b
-                    loss.backward()
                     gn = torch.nn.utils.clip_grad_norm_(head_params, 1.0)
                     if not bool(torch.isfinite(gn).item()):
                         opt_a.zero_grad(set_to_none=True)
                         raise TrainingError(f"Non-finite probe grad_norm at step={ap_step + 1}")
                     opt_a.step()
+                    opt_a.zero_grad(set_to_none=True)
                     ap_step += 1
+                    ap_opt_step += 1
 
-                    is_last_batch_of_run = ep == ap_epochs and b_idx == cur_ep_steps
+                    is_last_batch_of_run = ep == ap_epochs and b_idx == cur_micro
                     do_eval = (
                         ap_eval_every > 0
                         and (
@@ -2242,10 +2375,10 @@ def run_adapt(
                         )
                     ) or (
                         ap_eval_every == 0
-                        and (b_idx == cur_ep_steps or ap_step >= ap_tot or is_last_batch_of_run)
+                        and (b_idx == cur_micro or ap_step >= ap_tot or is_last_batch_of_run)
                     )
                     if do_eval:
-                        ep_frac = round((ep - 1) + b_idx / cur_ep_steps, 2)
+                        ep_frac = round((ep - 1) + ap_opt_step / cur_ep_steps, 2)
                         tr_nll = (
                             float(ap_tr_loss_t.item()) / ap_tr_n if ap_tr_n > 0 else float("nan")
                         )

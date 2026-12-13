@@ -83,6 +83,28 @@ def _empirical_tail_u_overrides(
     return u_lo, u_hi
 
 
+def _empirical_quintile_u_edges(
+    cid: int,
+    *,
+    numeric_stats: dict[int, tuple[float, float, NDArray[np.float64]]] | None,
+) -> tuple[float, float, float, float] | None:
+    """Invert empirical ``q_grid`` at ``(0.10, 0.25, 0.75, 0.90)`` into ``u = asinh(z)``."""
+    if numeric_stats is None:
+        return None
+    st = numeric_stats.get(int(cid))
+    if st is None:
+        return None
+    med, iqr, q_grid = st
+    if q_grid.size < 2 or not (math.isfinite(med) and math.isfinite(iqr) and iqr > 0.0):
+        return None
+    probs = quantile_grid_probs("tail_refined" if q_grid.size == 33 else "uniform21")
+    if probs.size != q_grid.size:
+        probs = np.linspace(0.0, 1.0, q_grid.size, dtype=np.float64)
+    qs = (0.10, 0.25, 0.75, 0.90)
+    us = tuple(math.asinh((float(np.interp(p, probs, q_grid)) - med) / iqr) for p in qs)
+    return (us[0], us[1], us[2], us[3])
+
+
 class ApolloFoundationModel(nn.Module):
     """Unified Architecture v2/v3 continuous-time generative and competing-risk survival FM."""
 
@@ -622,6 +644,7 @@ class ApolloFoundationModel(nn.Module):
         crit_z_thresh: float = 2.5,
         low_q_thresh: float = 0.10,
         high_q_thresh: float = 0.90,
+        val_quintiles: bool = False,
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Batched PyTorch trajectory zero-shot risk (survival-weighted Rao-Blackwell or MC).
 
@@ -647,10 +670,11 @@ class ApolloFoundationModel(nn.Module):
 
         v_sz = int(self.spec.vocab_size)
         code_targets = sorted({int(c) for c in target_codes if 3 <= int(c) < v_sz})
+        valid_tail_ids = (1, 2, 3, 4, 5) if val_quintiles else (1, 2, 3, 4)
         tail_map: dict[int, set[int]] = {}
         for c_id, t_id in target_lab_tails:
             ci, ti = int(c_id), int(t_id)
-            if 3 <= ci < v_sz and ti in (1, 2, 3, 4):
+            if 3 <= ci < v_sz and ti in valid_tail_ids:
                 tail_map.setdefault(ci, set()).add(ti)
         # If a code is already a plain (tail=0) target, its occurrence subsumes any lab tail.
         for ci in code_targets:
@@ -713,6 +737,15 @@ class ApolloFoundationModel(nn.Module):
             req = tail_map.get(cid_i)
             if not req:
                 return False
+            if val_quintiles:
+                q_stratum = (
+                    1
+                    + int(q_v >= 0.10)
+                    + int(q_v >= 0.25)
+                    + int(q_v >= 0.75)
+                    + int(q_v >= 0.90)
+                )
+                return q_stratum in req
             if 1 in req and z_v <= -crit_z_thresh:
                 return True
             if 2 in req and q_v <= low_q_thresh:
@@ -953,6 +986,13 @@ class ApolloFoundationModel(nn.Module):
                                     low_q_thresh=low_q_thresh,
                                     high_q_thresh=high_q_thresh,
                                 )
+                                q_u_edges = (
+                                    _empirical_quintile_u_edges(
+                                        lab_cid, numeric_stats=numeric_stats
+                                    )
+                                    if val_quintiles
+                                    else None
+                                )
                                 p_tail = self.val_head.tail_probability(
                                     h_val_rb,
                                     c_emb_rb,
@@ -963,6 +1003,8 @@ class ApolloFoundationModel(nn.Module):
                                     high_q_thresh=high_q_thresh,
                                     low_q_u_override=lo_u_ov,
                                     high_q_u_override=hi_u_ov,
+                                    val_quintiles=val_quintiles,
+                                    quintile_u_edges=q_u_edges,
                                 )
                                 p_tail_by_lab[lab_cid] = p_tail
                                 p_step = p_step + probs[:, lab_cid] * p_tail
@@ -1035,6 +1077,11 @@ class ApolloFoundationModel(nn.Module):
                                 low_q_thresh=low_q_thresh,
                                 high_q_thresh=high_q_thresh,
                             )
+                            q_u_edges = (
+                                _empirical_quintile_u_edges(c_i, numeric_stats=numeric_stats)
+                                if val_quintiles
+                                else None
+                            )
                             _, z_i = self.val_head.sample(
                                 h_val_src[idx_t],
                                 c_emb_i,
@@ -1045,6 +1092,8 @@ class ApolloFoundationModel(nn.Module):
                                 high_q_thresh=high_q_thresh,
                                 low_q_u_override=lo_u_ov,
                                 high_q_u_override=hi_u_ov,
+                                val_quintiles=val_quintiles,
+                                quintile_u_edges=q_u_edges,
                             )
                             z_by_sub[sub_k] = float(z_i.item())
 
@@ -1123,6 +1172,7 @@ class ApolloFoundationModel(nn.Module):
         fixed_dt_min: float = 60.0,
         pack_tokens: int = 32768,
         max_context_len: int | None = None,
+        val_quintiles: bool = False,
     ) -> float:
         """Estimate single-patient trajectory risk via Rao-Blackwell hazard sum or MC."""
         probs, _ = self.predict_rollout_risk_batch(
@@ -1143,5 +1193,6 @@ class ApolloFoundationModel(nn.Module):
             fixed_dt_min=fixed_dt_min,
             pack_tokens=pack_tokens,
             max_context_len=max_context_len,
+            val_quintiles=val_quintiles,
         )
         return float(probs[0])
