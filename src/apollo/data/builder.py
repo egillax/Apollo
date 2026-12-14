@@ -93,6 +93,12 @@ def midrank_quantile(
     xv = np.asarray(x, dtype=np.float64)
     if clamp_to_grid and g.size >= 1:
         xv = np.clip(xv, float(g[0]), float(g[-1]))
+        span = float(g[-1] - g[0])
+        if span > 0.0 and g.size >= 2:
+            ties = np.unique(g[:-1][g[1:] == g[:-1]])
+            for vt in ties:
+                tol = 1e-6 * span + 1e-12 * max(1.0, abs(float(vt)))
+                xv = np.where(np.abs(xv - vt) <= tol, vt, xv)
     q_hi = np.interp(xv, g, p)
     q_lo = np.interp(-xv, -g[::-1], p[::-1])
     return np.clip(0.5 * (q_lo + q_hi), 0.0, 1.0)
