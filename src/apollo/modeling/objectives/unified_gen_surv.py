@@ -100,8 +100,10 @@ class HLGaussNumericHead(nn.Module):
         if 1 in t_set:
             lo_u_cands.append(math.asinh(-abs(float(crit_z_thresh))))
         if 2 in t_set:
-            if low_q_u_override is not None and math.isfinite(low_q_u_override):
-                lo_u_cands.append(float(low_q_u_override))
+            if low_q_u_override is not None and not math.isnan(low_q_u_override):
+                # -inf sentinel means boundary ties make q <= low_q_thresh empty
+                if low_q_u_override != -float("inf"):
+                    lo_u_cands.append(float(low_q_u_override))
             else:
                 z_lo = float(
                     torch.erfinv(
@@ -112,8 +114,10 @@ class HLGaussNumericHead(nn.Module):
                 )
                 lo_u_cands.append(math.asinh(z_lo))
         if 3 in t_set:
-            if high_q_u_override is not None and math.isfinite(high_q_u_override):
-                hi_u_cands.append(float(high_q_u_override))
+            if high_q_u_override is not None and not math.isnan(high_q_u_override):
+                # +inf sentinel means boundary ties make q >= high_q_thresh empty
+                if high_q_u_override != float("inf"):
+                    hi_u_cands.append(float(high_q_u_override))
             else:
                 z_hi = float(
                     torch.erfinv(
@@ -165,6 +169,7 @@ class HLGaussNumericHead(nn.Module):
         high_q_u_override: float | None = None,
         val_quintiles: bool = False,
         quintile_u_edges: tuple[float, float, float, float] | None = None,
+        quintile_u_bounds: tuple[float, float, int, int] | None = None,
     ) -> list[tuple[float, float]]:
         """Return sorted disjoint ``(lo, hi)`` intervals in ``u = asinh(z)`` space for ``tails``."""
         t_set = {int(t) for t in tails}
@@ -172,14 +177,31 @@ class HLGaussNumericHead(nn.Module):
             return []
         if val_quintiles:
             u10, u25, u75, u90 = self._resolve_quintile_u_edges(quintile_u_edges)
-            strata: dict[int, tuple[float, float]] = {
-                1: (-float("inf"), u10),
-                2: (u10, u25),
-                3: (u25, u75),
-                4: (u75, u90),
-                5: (u90, float("inf")),
-            }
-            raw_ivs = [strata[t] for t in sorted(t_set) if t in strata]
+            if quintile_u_bounds is not None:
+                u_min, u_max, s_min, s_max = quintile_u_bounds
+                u_min_f = min(float(u_min), u10)
+                u_max_f = max(float(u_max), u90)
+                by_stratum: dict[int, list[tuple[float, float]]] = {
+                    1: [(u_min_f, u10)],
+                    2: [(u10, u25)],
+                    3: [(u25, u75)],
+                    4: [(u75, u90)],
+                    5: [(u90, u_max_f)],
+                }
+                if int(s_min) in by_stratum:
+                    by_stratum[int(s_min)].append((-float("inf"), u_min_f))
+                if int(s_max) in by_stratum:
+                    by_stratum[int(s_max)].append((u_max_f, float("inf")))
+                raw_ivs = [iv for t in sorted(t_set) if t in by_stratum for iv in by_stratum[t]]
+            else:
+                strata: dict[int, tuple[float, float]] = {
+                    1: (-float("inf"), u10),
+                    2: (u10, u25),
+                    3: (u25, u75),
+                    4: (u75, u90),
+                    5: (u90, float("inf")),
+                }
+                raw_ivs = [strata[t] for t in sorted(t_set) if t in strata]
         else:
             u_lo, u_hi = self._tail_u_cutoffs(
                 tails=tails,
@@ -216,6 +238,7 @@ class HLGaussNumericHead(nn.Module):
         high_q_u_override: float | None = None,
         val_quintiles: bool = False,
         quintile_u_edges: tuple[float, float, float, float] | None = None,
+        quintile_u_bounds: tuple[float, float, int, int] | None = None,
     ) -> torch.Tensor:
         """Return per-bin overlap fraction ``[n_bins]`` in ``[0, 1]`` for the union of ``tails``."""
         edges = self.edges.float()
@@ -231,6 +254,7 @@ class HLGaussNumericHead(nn.Module):
             high_q_u_override=high_q_u_override,
             val_quintiles=val_quintiles,
             quintile_u_edges=quintile_u_edges,
+            quintile_u_bounds=quintile_u_bounds,
         )
         for lo, hi in ivs:
             a = (
@@ -261,6 +285,7 @@ class HLGaussNumericHead(nn.Module):
         high_q_u_override: float | None = None,
         val_quintiles: bool = False,
         quintile_u_edges: tuple[float, float, float, float] | None = None,
+        quintile_u_bounds: tuple[float, float, int, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample ``(u, z_rob = sinh(u))`` conditioned on ``(h_last, concept_emb)``.
 
@@ -286,6 +311,7 @@ class HLGaussNumericHead(nn.Module):
                 high_q_u_override=high_q_u_override,
                 val_quintiles=val_quintiles,
                 quintile_u_edges=quintile_u_edges,
+                quintile_u_bounds=quintile_u_bounds,
             )
             # Complement of excluded intervals on [v_min, v_max]
             keep_ivs: list[tuple[float, float]] = []
@@ -346,6 +372,7 @@ class HLGaussNumericHead(nn.Module):
         high_q_u_override: float | None = None,
         val_quintiles: bool = False,
         quintile_u_edges: tuple[float, float, float, float] | None = None,
+        quintile_u_bounds: tuple[float, float, int, int] | None = None,
     ) -> torch.Tensor:
         """Exact piecewise-uniform tail probability ``P(value in union(tails) | h_last, code)``.
 
@@ -370,6 +397,7 @@ class HLGaussNumericHead(nn.Module):
             high_q_u_override=high_q_u_override,
             val_quintiles=val_quintiles,
             quintile_u_edges=quintile_u_edges,
+            quintile_u_bounds=quintile_u_bounds,
         )
         return (probs * frac.unsqueeze(0)).sum(dim=-1).clamp(0.0, 1.0)
 

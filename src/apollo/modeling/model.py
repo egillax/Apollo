@@ -14,7 +14,7 @@ from numpy.typing import NDArray
 
 from apollo.core.errors import SpecError
 from apollo.core.specs import BOS_ID, PAD_ID, UNK_ID, ModelSpec
-from apollo.data.builder import quantile_grid_probs
+from apollo.data.builder import midrank_quantile, q_probs_for_grid_len
 from apollo.data.store import compute_causal_within_code_delta
 from apollo.modeling.backbones import build_backbone
 from apollo.modeling.backbones.causal_transformer import SwiGLU
@@ -33,6 +33,11 @@ from apollo.modeling.objectives.unified_gen_surv import (
 from apollo.modeling.packing import PackedBatch, collate_packed
 
 
+def _quintile_stratum_from_q(q_v: float) -> int:
+    """Map quantile ``q in [0, 1]`` to 5-stratum ID matching ``SurvivalTargetSpec``."""
+    return 1 + int(q_v >= 0.10) + int(q_v >= 0.25) + int(q_v >= 0.75) + int(q_v >= 0.90)
+
+
 def _z_to_quantile(
     cid: int,
     z_val: float,
@@ -40,9 +45,11 @@ def _z_to_quantile(
 ) -> float:
     """Map sampled robust z-score ``z_val`` to empirical quantile ``q in [0, 1]``.
 
-    Uses the stored empirical quantile grid ``(median, iqr, q_grid)`` when available so skewed
-    measurements stay consistent with training quantiles; falls back to Gaussian ``Phi(1.349 z)``
-    only when empirical stats are absent.
+    Uses tie-centered mid-rank interpolation on the stored empirical quantile grid
+    ``(median, iqr, q_grid)`` clamped to the empirical support ``[q_grid[0], q_grid[-1]]`` so
+    skewed, constant, zero-inflated, and right-capped labs match training quantiles and
+    Rao-Blackwell analytic intervals; falls back to Gaussian ``Phi(1.349 z)`` only when
+    empirical stats are absent.
     """
     if numeric_stats is not None:
         st = numeric_stats.get(int(cid))
@@ -50,10 +57,8 @@ def _z_to_quantile(
             med, iqr, q_grid = st
             if q_grid.size >= 2 and math.isfinite(med) and math.isfinite(iqr) and iqr > 0.0:
                 raw_v = med + float(z_val) * iqr
-                probs = quantile_grid_probs("tail_refined" if q_grid.size == 33 else "uniform21")
-                if probs.size != q_grid.size:
-                    probs = np.linspace(0.0, 1.0, q_grid.size, dtype=np.float64)
-                return float(np.clip(np.interp(raw_v, q_grid, probs), 0.0, 1.0))
+                probs = q_probs_for_grid_len(q_grid.size)
+                return float(midrank_quantile(raw_v, q_grid, probs, clamp_to_grid=True))
     return 0.5 * (1.0 + math.erf((float(z_val) * 1.349) / math.sqrt(2.0)))
 
 
@@ -64,7 +69,11 @@ def _empirical_tail_u_overrides(
     low_q_thresh: float,
     high_q_thresh: float,
 ) -> tuple[float | None, float | None]:
-    """Invert empirical ``q_grid`` at ``low_q_thresh`` / ``high_q_thresh`` into ``u = asinh(z)``."""
+    """Invert empirical ``q_grid`` at ``low_q_thresh`` / ``high_q_thresh`` into ``u = asinh(z)``.
+
+    Returns ``-inf`` / ``+inf`` sentinels when boundary plateaus make the quantile tail empty or
+    universal under clamped mid-rank semantics (matching ``_z_to_quantile`` and store labels).
+    """
     if numeric_stats is None:
         return None, None
     st = numeric_stats.get(int(cid))
@@ -73,14 +82,55 @@ def _empirical_tail_u_overrides(
     med, iqr, q_grid = st
     if q_grid.size < 2 or not (math.isfinite(med) and math.isfinite(iqr) and iqr > 0.0):
         return None, None
-    probs = quantile_grid_probs("tail_refined" if q_grid.size == 33 else "uniform21")
-    if probs.size != q_grid.size:
-        probs = np.linspace(0.0, 1.0, q_grid.size, dtype=np.float64)
-    raw_lo = float(np.interp(float(low_q_thresh), probs, q_grid))
-    raw_hi = float(np.interp(float(high_q_thresh), probs, q_grid))
-    u_lo = math.asinh((raw_lo - med) / iqr)
-    u_hi = math.asinh((raw_hi - med) / iqr)
+    probs = q_probs_for_grid_len(q_grid.size)
+    q_min = float(midrank_quantile(float(q_grid[0]), q_grid, probs, clamp_to_grid=True))
+    q_max = float(midrank_quantile(float(q_grid[-1]), q_grid, probs, clamp_to_grid=True))
+
+    lo_t = float(low_q_thresh)
+    if q_min > lo_t:
+        u_lo = -float("inf")
+    elif q_max <= lo_t:
+        u_lo = float("inf")
+    else:
+        raw_lo = float(np.interp(lo_t, probs, q_grid))
+        u_lo = math.asinh((raw_lo - med) / iqr)
+
+    hi_t = float(high_q_thresh)
+    if q_max < hi_t:
+        u_hi = float("inf")
+    elif q_min >= hi_t:
+        u_hi = -float("inf")
+    else:
+        raw_hi = float(np.interp(hi_t, probs, q_grid))
+        u_hi = math.asinh((raw_hi - med) / iqr)
+
     return u_lo, u_hi
+
+
+def _empirical_quintile_partition(
+    cid: int,
+    *,
+    numeric_stats: dict[int, tuple[float, float, NDArray[np.float64]]] | None,
+) -> tuple[tuple[float, float, float, float], tuple[float, float, int, int]] | None:
+    """Return ``((u10, u25, u75, u90), (u_min, u_max, s_min, s_max))`` for empirical quintiles."""
+    if numeric_stats is None:
+        return None
+    st = numeric_stats.get(int(cid))
+    if st is None:
+        return None
+    med, iqr, q_grid = st
+    if q_grid.size < 2 or not (math.isfinite(med) and math.isfinite(iqr) and iqr > 0.0):
+        return None
+    probs = q_probs_for_grid_len(q_grid.size)
+    qs = (0.10, 0.25, 0.75, 0.90)
+    us = tuple(math.asinh((float(np.interp(p, probs, q_grid)) - med) / iqr) for p in qs)
+    u_min = math.asinh((float(q_grid[0]) - med) / iqr)
+    u_max = math.asinh((float(q_grid[-1]) - med) / iqr)
+    q_min = float(midrank_quantile(float(q_grid[0]), q_grid, probs, clamp_to_grid=True))
+    q_max = float(midrank_quantile(float(q_grid[-1]), q_grid, probs, clamp_to_grid=True))
+    s_min = _quintile_stratum_from_q(q_min)
+    s_max = _quintile_stratum_from_q(q_max)
+    return (us[0], us[1], us[2], us[3]), (u_min, u_max, s_min, s_max)
 
 
 def _empirical_quintile_u_edges(
@@ -89,20 +139,8 @@ def _empirical_quintile_u_edges(
     numeric_stats: dict[int, tuple[float, float, NDArray[np.float64]]] | None,
 ) -> tuple[float, float, float, float] | None:
     """Invert empirical ``q_grid`` at ``(0.10, 0.25, 0.75, 0.90)`` into ``u = asinh(z)``."""
-    if numeric_stats is None:
-        return None
-    st = numeric_stats.get(int(cid))
-    if st is None:
-        return None
-    med, iqr, q_grid = st
-    if q_grid.size < 2 or not (math.isfinite(med) and math.isfinite(iqr) and iqr > 0.0):
-        return None
-    probs = quantile_grid_probs("tail_refined" if q_grid.size == 33 else "uniform21")
-    if probs.size != q_grid.size:
-        probs = np.linspace(0.0, 1.0, q_grid.size, dtype=np.float64)
-    qs = (0.10, 0.25, 0.75, 0.90)
-    us = tuple(math.asinh((float(np.interp(p, probs, q_grid)) - med) / iqr) for p in qs)
-    return (us[0], us[1], us[2], us[3])
+    part = _empirical_quintile_partition(cid, numeric_stats=numeric_stats)
+    return None if part is None else part[0]
 
 
 class ApolloFoundationModel(nn.Module):
@@ -738,14 +776,7 @@ class ApolloFoundationModel(nn.Module):
             if not req:
                 return False
             if val_quintiles:
-                q_stratum = (
-                    1
-                    + int(q_v >= 0.10)
-                    + int(q_v >= 0.25)
-                    + int(q_v >= 0.75)
-                    + int(q_v >= 0.90)
-                )
-                return q_stratum in req
+                return _quintile_stratum_from_q(q_v) in req
             if 1 in req and z_v <= -crit_z_thresh:
                 return True
             if 2 in req and q_v <= low_q_thresh:
@@ -986,8 +1017,8 @@ class ApolloFoundationModel(nn.Module):
                                     low_q_thresh=low_q_thresh,
                                     high_q_thresh=high_q_thresh,
                                 )
-                                q_u_edges = (
-                                    _empirical_quintile_u_edges(
+                                q_part = (
+                                    _empirical_quintile_partition(
                                         lab_cid, numeric_stats=numeric_stats
                                     )
                                     if val_quintiles
@@ -1004,7 +1035,8 @@ class ApolloFoundationModel(nn.Module):
                                     low_q_u_override=lo_u_ov,
                                     high_q_u_override=hi_u_ov,
                                     val_quintiles=val_quintiles,
-                                    quintile_u_edges=q_u_edges,
+                                    quintile_u_edges=None if q_part is None else q_part[0],
+                                    quintile_u_bounds=None if q_part is None else q_part[1],
                                 )
                                 p_tail_by_lab[lab_cid] = p_tail
                                 p_step = p_step + probs[:, lab_cid] * p_tail
@@ -1077,8 +1109,8 @@ class ApolloFoundationModel(nn.Module):
                                 low_q_thresh=low_q_thresh,
                                 high_q_thresh=high_q_thresh,
                             )
-                            q_u_edges = (
-                                _empirical_quintile_u_edges(c_i, numeric_stats=numeric_stats)
+                            q_part = (
+                                _empirical_quintile_partition(c_i, numeric_stats=numeric_stats)
                                 if val_quintiles
                                 else None
                             )
@@ -1093,7 +1125,8 @@ class ApolloFoundationModel(nn.Module):
                                 low_q_u_override=lo_u_ov,
                                 high_q_u_override=hi_u_ov,
                                 val_quintiles=val_quintiles,
-                                quintile_u_edges=q_u_edges,
+                                quintile_u_edges=None if q_part is None else q_part[0],
+                                quintile_u_bounds=None if q_part is None else q_part[1],
                             )
                             z_by_sub[sub_k] = float(z_i.item())
 

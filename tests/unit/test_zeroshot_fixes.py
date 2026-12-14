@@ -1034,3 +1034,223 @@ def test_p0_cached_prompt_probe_respects_min_batch_patients(tmp_path: Path) -> N
     assert len(logs) >= 3
     # Every epoch must finish cleanly at integer epoch >= 3.0 (not truncated at epoch ~1.0)
     assert max(float(r["epoch"]) for r in logs) >= 3.0 - 1e-6
+
+
+def test_p0_constant_and_partly_tied_grids_store_mc_rb_consistency() -> None:
+    """Observed store labels, MC rollouts, and Rao-Blackwell agree on constant & tied grids."""
+    import polars as pl
+
+    from apollo.data.builder import _apply_numeric_stats, _compute_train_numeric_stats
+    from apollo.engine.adapt import _build_rollout_numeric_stats
+    from apollo.modeling.model import (
+        _empirical_quintile_partition,
+        _empirical_tail_u_overrides,
+        _quintile_stratum_from_q,
+        _z_to_quantile,
+    )
+    from apollo.modeling.objectives.unified_gen_surv import HLGaussNumericHead
+
+    # Build train events for 3 single-unit labs:
+    #   code 4: constant (all 100 values == 7.0)
+    #   code 5: left-tied zero-inflated (80% == 0.0, 20% linear in (0, 10])
+    #   code 6: right-tied capped (70% linear in [70, 100), 30% == 100.0)
+    v_const = np.full(100, 7.0, dtype=np.float64)
+    v_left = np.concatenate([np.zeros(80, dtype=np.float64), np.linspace(0.5, 10.0, 20)])
+    v_right = np.concatenate([np.linspace(70.0, 99.5, 70), np.full(30, 100.0, dtype=np.float64)])
+    train_events = pl.DataFrame(
+        {
+            "code_id": np.concatenate(
+                [np.full(100, 4), np.full(100, 5), np.full(100, 6)]
+            ).astype(np.int32),
+            "unit_id": np.full(300, 2, dtype=np.int16),
+            "num_val": np.concatenate([v_const, v_left, v_right]),
+        }
+    )
+    ns_df, lookup = _compute_train_numeric_stats(
+        train_events, min_numeric_count=10, quantile_grid="tail_refined"
+    )
+    rollout_stats, multi_u = _build_rollout_numeric_stats(ns_df)
+    assert multi_u == set()
+
+    # 1. Observed store labels match _z_to_quantile on all three plateau values
+    obs_codes = np.array([4, 5, 6], dtype=np.int32)
+    obs_units = np.array([2, 2, 2], dtype=np.int16)
+    obs_vals = np.array([7.0, 0.0, 100.0], dtype=np.float64)
+    obs_z, obs_q = _apply_numeric_stats(obs_codes, obs_units, obs_vals, lookup, z_clip=20.0)
+
+    # Constant 7 -> store q=0.50 (stratum 3 normal), MC _z_to_quantile=0.50 (NOT 0.999!)
+    assert abs(float(obs_q[0]) - 0.50) < 1e-5
+    assert _quintile_stratum_from_q(float(obs_q[0])) == 3
+    for z_probe in (-0.25, 0.0, 0.25):
+        q_mc = _z_to_quantile(4, z_probe, rollout_stats)
+        assert abs(q_mc - 0.50) < 1e-5
+        assert _quintile_stratum_from_q(q_mc) == 3
+
+    # Left-tied 80% zeros -> store & MC at 0.0 both assign ~0.40 (stratum 3 normal)
+    assert abs(float(obs_q[1]) - _z_to_quantile(5, float(obs_z[1]), rollout_stats)) < 1e-5
+    assert _quintile_stratum_from_q(float(obs_q[1])) == 3
+
+    # Right-tied 30% at 100 -> store & MC at 100.0 both assign ~0.85 (stratum 4 high, NOT 5!)
+    assert abs(float(obs_q[2]) - _z_to_quantile(6, float(obs_z[2]), rollout_stats)) < 1e-5
+    assert _quintile_stratum_from_q(float(obs_q[2])) == 4
+
+    # 2. Analytic HL-Gauss Rao-Blackwell probabilities (5-stratum & 4-tail)
+    torch.manual_seed(3)
+    head = HLGaussNumericHead(hidden_size=8, n_bins=24, v_min=-4.5, v_max=4.5)
+    h = torch.randn(3, 8)
+    c = torch.randn(3, 8)
+
+    # Constant lab (code 4): normal stratum has P=1.0, all abnormal strata/tails have P=0.0
+    q_part_4 = _empirical_quintile_partition(4, numeric_stats=rollout_stats)
+    assert q_part_4 is not None
+    p4 = {
+        s: head.tail_probability(
+            h,
+            c,
+            tails=[s],
+            val_quintiles=True,
+            quintile_u_edges=q_part_4[0],
+            quintile_u_bounds=q_part_4[1],
+        )
+        for s in (1, 2, 3, 4, 5)
+    }
+    np.testing.assert_allclose(p4[3].numpy(), np.ones(3), atol=1e-5)
+    for s in (1, 2, 4, 5):
+        np.testing.assert_allclose(p4[s].numpy(), np.zeros(3), atol=1e-6)
+    lo4, hi4 = _empirical_tail_u_overrides(
+        4, numeric_stats=rollout_stats, low_q_thresh=0.10, high_q_thresh=0.90
+    )
+    p4_low = head.tail_probability(h, c, tails=[2], low_q_u_override=lo4, high_q_u_override=hi4)
+    p4_high = head.tail_probability(h, c, tails=[3], low_q_u_override=lo4, high_q_u_override=hi4)
+    np.testing.assert_allclose(p4_low.numpy(), np.zeros(3), atol=1e-6)
+    np.testing.assert_allclose(p4_high.numpy(), np.zeros(3), atol=1e-6)
+
+    # Left-tied (code 5) & right-tied (code 6): exact 5-stratum partition summing to 1.0,
+    # non-zero width on the boundary plateau's stratum, zero mass on unreachable tails
+    q_part_5 = _empirical_quintile_partition(5, numeric_stats=rollout_stats)
+    q_part_6 = _empirical_quintile_partition(6, numeric_stats=rollout_stats)
+    assert q_part_5 is not None and q_part_6 is not None
+    p5 = {
+        s: head.tail_probability(
+            h,
+            c,
+            tails=[s],
+            val_quintiles=True,
+            quintile_u_edges=q_part_5[0],
+            quintile_u_bounds=q_part_5[1],
+        )
+        for s in (1, 2, 3, 4, 5)
+    }
+    np.testing.assert_allclose(torch.stack(list(p5.values())).sum(dim=0).numpy(), np.ones(3), atol=1e-5)
+    np.testing.assert_allclose(p5[1].numpy(), np.zeros(3), atol=1e-6)
+    np.testing.assert_allclose(p5[2].numpy(), np.zeros(3), atol=1e-6)
+    assert float(p5[3].min().item()) > 0.1
+
+    p6 = {
+        s: head.tail_probability(
+            h,
+            c,
+            tails=[s],
+            val_quintiles=True,
+            quintile_u_edges=q_part_6[0],
+            quintile_u_bounds=q_part_6[1],
+        )
+        for s in (1, 2, 3, 4, 5)
+    }
+    np.testing.assert_allclose(torch.stack(list(p6.values())).sum(dim=0).numpy(), np.ones(3), atol=1e-5)
+    np.testing.assert_allclose(p6[5].numpy(), np.zeros(3), atol=1e-6)
+    assert float(p6[4].min().item()) > 0.1
+    lo6, hi6 = _empirical_tail_u_overrides(
+        6, numeric_stats=rollout_stats, low_q_thresh=0.10, high_q_thresh=0.90
+    )
+    p6_high = head.tail_probability(h, c, tails=[3], low_q_u_override=lo6, high_q_u_override=hi6)
+    np.testing.assert_allclose(p6_high.numpy(), np.zeros(3), atol=1e-6)
+
+    # 3. End-to-end predict_rollout_risk_batch: MC converges to Rao-Blackwell on constant & tied
+    torch.manual_seed(11)
+    spec = UnifiedV3(
+        size="tiny", backbone="causal_transformer", compile_flex=False
+    ).build_model_spec(vocab_size=12)
+    model = ApolloFoundationModel(spec)
+    assert model.dt_gen_head is not None
+    with torch.no_grad():
+        model.dt_gen_head.proj.weight.zero_()
+        model.dt_gen_head.proj.bias.zero_()
+        model.dt_gen_head.proj.bias[0] = 20.0  # deterministic dt=0 inside horizon
+    prefix = {
+        "code": np.array([1, 3], dtype=np.int64),
+        "num_q": np.zeros(2, dtype=np.float32),
+        "num_z": np.zeros(2, dtype=np.float32),
+        "has_num": np.zeros(2, dtype=np.float32),
+        "age_yrs": np.full(2, 55.0, dtype=np.float32),
+        "dt_min": np.array([0.0, 60.0], dtype=np.float32),
+        "time_min": np.array([0.0, 60.0], dtype=np.float32),
+        "ts_pos_id": np.array([0, 1], dtype=np.int64),
+        "is_prefix": np.array([True, False], dtype=bool),
+        "patient_feats": np.zeros(5, dtype=np.float32),
+    }
+    has_num = np.ones(12, dtype=bool)
+    for lab_cid, expected_zero in ((4, (1, 2, 4, 5)), (5, (1, 2)), (6, (5,))):
+        mask = np.zeros(12, dtype=bool)
+        mask[lab_cid] = True
+        rb_tot = 0.0
+        for stratum in (1, 2, 3, 4, 5):
+            p_rb, _ = model.predict_rollout_risk_batch(
+                [prefix],
+                target_lab_tails=[(lab_cid, stratum)],
+                horizon_min=1440.0,
+                n_rollouts=1,
+                max_new_events=1,
+                method="rao_blackwell",
+                has_num_stats=has_num,
+                numeric_stats=rollout_stats,
+                allowed_vocab_mask=mask,
+                val_quintiles=True,
+            )
+            p_mc, _ = model.predict_rollout_risk_batch(
+                [prefix],
+                target_lab_tails=[(lab_cid, stratum)],
+                horizon_min=1440.0,
+                n_rollouts=1024,
+                max_new_events=1,
+                method="mc",
+                has_num_stats=has_num,
+                numeric_stats=rollout_stats,
+                allowed_vocab_mask=mask,
+                val_quintiles=True,
+            )
+            rb_tot += float(p_rb[0])
+            if stratum in expected_zero:
+                assert float(p_rb[0]) == 0.0
+                assert float(p_mc[0]) == 0.0
+            else:
+                assert abs(float(p_rb[0]) - float(p_mc[0])) < 0.08
+        assert abs(rb_tot - 1.0) < 1e-5
+
+    # 4. Multi-unit pooled ties preserve flat plateaus without right-endpoint drift
+    from apollo.data.builder import quantile_grid_probs
+
+    probs = quantile_grid_probs("tail_refined")
+    z_smooth = -2.0 + 4.0 * probs
+    z_const = np.zeros_like(probs)
+    z_left80 = np.where(probs <= 0.80, 0.0, (probs - 0.80) * 10.0)
+    ns_multi = pl.DataFrame(
+        {
+            "code_id": [10, 10, 11, 11],
+            "unit_id": [2, 3, 2, 3],
+            "n": [100, 100, 100, 100],
+            "median": [7.0, 50.0, 0.0, 0.0],
+            "iqr": [1.0, 10.0, 1.0, 2.0],
+            "q_grid": [
+                (7.0 + z_const).tolist(),
+                (50.0 + 10.0 * z_smooth).tolist(),
+                z_left80.tolist(),
+                (2.0 * z_left80).tolist(),
+            ],
+        }
+    )
+    pooled, multi_codes = _build_rollout_numeric_stats(ns_multi)
+    assert multi_codes == {10, 11}
+    assert abs(_z_to_quantile(10, 0.0, pooled) - 0.50) < 1e-3
+    assert abs(_z_to_quantile(11, 0.0, pooled) - 0.4005) < 1e-3
+    assert abs(_z_to_quantile(11, -1.0, pooled) - 0.4005) < 1e-3

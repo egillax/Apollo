@@ -36,7 +36,7 @@ from apollo._kernels.ipcw import (
 from apollo._kernels.visits import CehrGptTokenLayout
 from apollo.core.errors import DataError, SpecError, TrainingError
 from apollo.core.specs import AdaptSpec, SplitName
-from apollo.data.builder import quantile_grid_probs
+from apollo.data.builder import q_probs_for_grid_len, quantile_grid_probs
 from apollo.data.cohorts import TaskCohort
 from apollo.data.store import (
     SurvivalTargetSpec,
@@ -534,17 +534,25 @@ def _build_rollout_numeric_stats(
         z_grids: list[tuple[float, NDArray[np.float64], NDArray[np.float64]]] = []
         tot_n = 0.0
         for cnt, med, iqr, qg in entries:
-            p_u = quantile_grid_probs("tail_refined" if qg.size == 33 else "uniform21")
-            if p_u.size != qg.size:
-                p_u = np.linspace(0.0, 1.0, qg.size, dtype=np.float64)
+            p_u = q_probs_for_grid_len(qg.size)
             z_u = (qg - med) / iqr
             z_grids.append((cnt, z_u, p_u))
             tot_n += cnt
         z_knots = np.unique(np.concatenate([zg for _, zg, _ in z_grids]))
-        f_mix = np.zeros_like(z_knots, dtype=np.float64)
+        f_lo = np.zeros_like(z_knots, dtype=np.float64)
+        f_hi = np.zeros_like(z_knots, dtype=np.float64)
         for cnt, z_u, p_u in z_grids:
-            f_mix += (cnt / max(1e-12, tot_n)) * np.interp(z_knots, z_u, p_u)
-        z_mix = np.interp(target_probs, f_mix, z_knots)
+            w = cnt / max(1e-12, tot_n)
+            f_hi += w * np.interp(z_knots, z_u, p_u)
+            f_lo += w * np.interp(-z_knots, -z_u[::-1], p_u[::-1])
+        # Preserve point-mass jumps as flat plateaus when inverting the pooled CDF
+        f_pts = np.empty(2 * z_knots.size, dtype=np.float64)
+        z_pts = np.empty(2 * z_knots.size, dtype=np.float64)
+        f_pts[0::2] = f_lo
+        f_pts[1::2] = f_hi
+        z_pts[0::2] = z_knots
+        z_pts[1::2] = z_knots
+        z_mix = np.interp(target_probs, f_pts, z_pts)
         out[cid] = (0.0, 1.0, z_mix)
     return out, multi_unit_codes
 

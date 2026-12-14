@@ -72,6 +72,32 @@ def q_probs_for_grid_len(grid_len: int) -> np.ndarray:
     return np.linspace(0.0, 1.0, max(2, n), dtype=np.float64)
 
 
+def midrank_quantile(
+    x: float | np.ndarray,
+    grid: np.ndarray,
+    probs: np.ndarray | None = None,
+    *,
+    clamp_to_grid: bool = False,
+) -> np.ndarray:
+    """Tie-centered mid-rank interpolation on a monotone empirical ``q_grid``.
+
+    Exact on strictly increasing grids and unbiased (midpoint of ``[p_lo, p_hi]``) on flat
+    plateaus such as constant, zero-inflated, or capped clinical labs. When ``clamp_to_grid``
+    is True (used by continuous-density rollouts), values outside ``[grid[0], grid[-1]]`` are
+    clamped to the boundary plateau so continuous density mass on a degenerate or censored
+    boundary maps to that boundary's mid-rank quantile rather than jumping to an out-of-support
+    tail.
+    """
+    g = np.asarray(grid, dtype=np.float64)
+    p = q_probs_for_grid_len(g.size) if probs is None else np.asarray(probs, dtype=np.float64)
+    xv = np.asarray(x, dtype=np.float64)
+    if clamp_to_grid and g.size >= 1:
+        xv = np.clip(xv, float(g[0]), float(g[-1]))
+    q_hi = np.interp(xv, g, p)
+    q_lo = np.interp(-xv, -g[::-1], p[::-1])
+    return np.clip(0.5 * (q_lo + q_hi), 0.0, 1.0)
+
+
 @dataclass(frozen=True, slots=True)
 class TimelineStoreBuilder:
     """Configuration for compiling tabular EHR events into a zero-copy TimelineStore v2."""
@@ -203,9 +229,7 @@ def _apply_numeric_stats(
         z = np.clip((x - med) / iqr, -z_clip, z_clip).astype(np.float32)
         # Tie-centered mid-rank interpolation: exact on strictly increasing grids,
         # unbiased (0.5 on constant / capped / zero-inflated plateaus).
-        q_hi = np.interp(x, grid, q_y)
-        q_lo = np.interp(-x, -grid[::-1], q_y[::-1])
-        q = np.clip(0.5 * (q_lo + q_hi), 0.0, 1.0).astype(np.float32)
+        q = midrank_quantile(x, grid, q_y, clamp_to_grid=False).astype(np.float32)
         out_idx = finite_idx[pos]
         num_z[out_idx] = z
         num_q[out_idx] = q
