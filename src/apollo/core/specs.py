@@ -128,6 +128,7 @@ class ModelSpec:
     query_surv_dv: int = 32
     query_surv_open_vocab_weight: float = 0.25
     query_surv_open_vocab_neg: int = 256
+    query_surv_gated_interaction: bool = False
     motor_hierarchical: bool = True
     motor_ont_vocab_size: int = 0
     motor_data_driven_bins: bool = False

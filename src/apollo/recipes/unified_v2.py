@@ -143,6 +143,7 @@ class UnifiedV4:
     query_surv_dv: int = 32
     query_surv_open_vocab_weight: float = 0.25
     query_surv_open_vocab_neg: int = 256
+    query_surv_gated_interaction: bool = True
     compile_flex: bool = True
 
     def build_model_spec(self, vocab_size: int) -> ModelSpec:
@@ -173,5 +174,6 @@ class UnifiedV4:
             query_surv_dv=self.query_surv_dv,
             query_surv_open_vocab_weight=self.query_surv_open_vocab_weight,
             query_surv_open_vocab_neg=self.query_surv_open_vocab_neg,
+            query_surv_gated_interaction=self.query_surv_gated_interaction,
             compile_flex=self.compile_flex,
         )

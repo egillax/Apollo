@@ -1610,7 +1610,9 @@ class _ApolloBaseEstimator(Estimator):
                 if use_l2_sp:
                     bb_anchor: dict[int, torch.Tensor] = {}
                     for name, p in clf.model.named_parameters():
-                        is_emb = "code_emb" in name or "tail_emb" in name
+                        is_emb = (
+                            "code_emb" in name or "tail_emb" in name or "tail_scale" in name
+                        )
                         is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
                         is_scale = "x0_res_scale" in name or "x0_in_scale" in name
                         if (

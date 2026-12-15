@@ -165,7 +165,7 @@ def test_chunked_query_surv_core_grad_parity() -> None:
     q2 = q_c.detach().clone().requires_grad_(True)
     b2 = bias.detach().clone().requires_grad_(True)
     loss_ck = _ChunkedQuerySurvCoreFn.apply(
-        u2, t2, o2, q2, b2, c_cap, ndt, edges, tw, nd, -25.0, 13
+        u2, t2, o2, q2, b2, c_cap, ndt, edges, tw, nd, -25.0, 13, None, None
     )
     loss_ck.backward()
 
@@ -176,6 +176,48 @@ def test_chunked_query_surv_core_grad_parity() -> None:
         (o2.grad, o_c.grad),
         (q2.grad, q_c.grad),
         (b2.grad, bias.grad),
+    ):
+        assert g1 is not None and g2 is not None
+        assert torch.allclose(g1, g2, atol=1e-4, rtol=1e-4)
+
+    # Also verify exact analytical backward with per-horizon bin_mod and custom ctx_scale
+    u3 = u.detach().clone().requires_grad_(True)
+    t3 = t_p.detach().clone().requires_grad_(True)
+    o3 = o_c.detach().clone().requires_grad_(True)
+    q3 = q_c.detach().clone().requires_grad_(True)
+    b3 = bias.detach().clone().requires_grad_(True)
+    bm = (1.0 + torch.tanh(torch.randn(m_tot, k_bins) * 0.5)).detach().requires_grad_(True)
+    d_v_scale = 8.0**-0.5
+
+    eta_g = (
+        torch.einsum("skd,md->smk", u3, t3) * (rank**-0.5)
+        + ((o3 @ q3.t()) * d_v_scale).unsqueeze(-1) * bm.unsqueeze(0)
+        + b3.unsqueeze(0)
+    ).clamp(-25.0, 5.0)
+    r_g = expo * torch.exp(eta_g)
+    dev_g = torch.where(in_b, r_g - 1.0 - (eta_g + log_e), r_g).sum(dim=-1)
+    loss_ref_g = (tw * dev_g.mean(dim=0)).mean() / nd
+    loss_ref_g.backward()
+
+    u4 = u.detach().clone().requires_grad_(True)
+    t4 = t_p.detach().clone().requires_grad_(True)
+    o4 = o_c.detach().clone().requires_grad_(True)
+    q4 = q_c.detach().clone().requires_grad_(True)
+    b4 = bias.detach().clone().requires_grad_(True)
+    bm4 = bm.detach().clone().requires_grad_(True)
+    loss_ck_g = _ChunkedQuerySurvCoreFn.apply(
+        u4, t4, o4, q4, b4, c_cap, ndt, edges, tw, nd, -25.0, 13, bm4, d_v_scale
+    )
+    loss_ck_g.backward()
+
+    assert torch.allclose(loss_ck_g, loss_ref_g, atol=1e-5, rtol=1e-5)
+    for g1, g2 in (
+        (u4.grad, u3.grad),
+        (t4.grad, t3.grad),
+        (o4.grad, o3.grad),
+        (q4.grad, q3.grad),
+        (b4.grad, b3.grad),
+        (bm4.grad, bm.grad),
     ):
         assert g1 is not None and g2 is not None
         assert torch.allclose(g1, g2, atol=1e-4, rtol=1e-4)
@@ -386,3 +428,110 @@ def test_unified_v4_end_to_end_pretrain_zeroshot_prompt_and_lpft(tmp_path: Path)
         z1, _ = loaded.surv_head.encode_anchors(h1, x01, b1, loaded.time_plr, anc_i, anc_d)
         z2, _ = loaded.surv_head.encode_anchors(h2, x02, b2, loaded.time_plr, anc_i, anc_d)
     assert torch.allclose(z1, z2, atol=1e-5, rtol=1e-5)
+
+
+def test_query_surv_gated_interaction_breaks_lab_tail_additive_collapse(tmp_path: Path) -> None:
+    """Per-tail FiLM + residual query MLP + gated head/bin_mod resolves (lab, tail) XOR interaction
+    without breaking legacy checkpoint deserialization (query_surv_gated_interaction=False).
+    """
+    from apollo.modeling.io import save_checkpoint
+    from apollo.modeling.registry import build_model
+
+    torch.manual_seed(11)
+    h_dim, vocab_sz, n_q, d_q, d_v, rank, k_bins = 32, 16, 4, 8, 8, 16, 9
+    head = ApolloQuerySurvHead(
+        h_dim,
+        vocab_size=vocab_sz,
+        n_targets=4,
+        time_cond_dim=16,
+        rank=rank,
+        n_queries=n_q,
+        d_q=d_q,
+        d_v=d_v,
+        n_tail_roles=6,
+        open_vocab=False,
+        gated_interaction=True,
+    )
+    assert head.tail_scale is not None and head.w_head_bin is not None and head.w_q_ctx is None
+
+    # 1) Step-0 identity: FiLM scale=0, head_v=0, bin_mod=1.0
+    code_emb = torch.randn(vocab_sz, h_dim)
+    e0 = head._compose_query_emb(code_emb[4:6], torch.tensor([1, 5], dtype=torch.long))
+    assert torch.allclose(e0, code_emb[4:6], atol=1e-6)
+    _, w_q0, bm0, _ = head._project_queries(e0)
+    assert torch.allclose(w_q0, torch.zeros_like(w_q0), atol=1e-6)
+    assert bm0 is not None and torch.allclose(bm0, torch.ones_like(bm0), atol=1e-6)
+
+    # 2) 2-lab x 2-tail XOR interaction:
+    #    Patient 0: Lab A (id 4) is crit_high (t5) & Lab B (id 5) is crit_low (t1)
+    #    Patient 1: Lab A (id 4) is crit_low  (t1) & Lab B (id 5) is crit_high (t5)
+    #    An additive (code + tail) linear scorer cannot separate all 4 pairs simultaneously.
+    u_fixed = torch.randn(2, k_bins, rank)
+    o_fixed = torch.randn(2, n_q * d_v)
+    cids = torch.tensor([4, 4, 5, 5], dtype=torch.long)
+    tids = torch.tensor([1, 5, 1, 5], dtype=torch.long)
+    # Target log-hazards: high (+2.0) for matching (patient, lab, tail), low (-2.0) for opposite,
+    # modulated differently at acute bin 0 vs chronic bin 8.
+    target = torch.zeros(2, 4, k_bins)
+    target[0, :, 0] = torch.tensor([-2.0, 2.0, 2.0, -2.0])
+    target[1, :, 0] = torch.tensor([2.0, -2.0, -2.0, 2.0])
+    target[0, :, 8] = torch.tensor([0.0, 0.0, 0.0, 0.0])
+    target[1, :, 8] = torch.tensor([0.0, 0.0, 0.0, 0.0])
+    base = torch.zeros(4, k_bins)
+
+    opt = torch.optim.Adam(head.parameters(), lr=3e-2)
+    for _ in range(80):
+        opt.zero_grad()
+        e_q = head._compose_query_emb(code_emb[cids], tids)
+        eta = head.score_queries_from_u(u_fixed, o_fixed, e_q, base)
+        loss = torch.nn.functional.mse_loss(eta[:, :, [0, 8]], target[:, :, [0, 8]])
+        loss.backward()
+        opt.step()
+
+    with torch.no_grad():
+        e_q = head._compose_query_emb(code_emb[cids], tids)
+        eta = head.score_queries_from_u(u_fixed, o_fixed, e_q, base)
+    # Patient 0: Lab A t5 >> t1 AND Lab B t1 >> t5 at acute bin 0
+    assert float(eta[0, 1, 0] - eta[0, 0, 0]) > 2.5
+    assert float(eta[0, 2, 0] - eta[0, 3, 0]) > 2.5
+    # Patient 1: exact opposite direction for both labs!
+    assert float(eta[1, 0, 0] - eta[1, 1, 0]) > 2.5
+    assert float(eta[1, 3, 0] - eta[1, 2, 0]) > 2.5
+    # All gated modules received finite gradients and zero-init interaction weights moved away from 0
+    for mod in (
+        head.tail_scale,
+        head.q_mlp_up,
+        head.q_mlp_down,
+        head.w_head_gate,
+        head.w_head_v,
+        head.w_head_bin,
+    ):
+        assert mod is not None
+        assert all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in mod.parameters())
+    for z_mod in (head.tail_scale, head.q_mlp_down, head.w_head_v, head.w_head_bin):
+        assert z_mod is not None
+        assert float(z_mod.weight.detach().abs().sum()) > 1e-3
+
+    # 3) Legacy checkpoint backward-compatibility: config without query_surv_gated_interaction
+    #    defaults to False (w_q_ctx path), while new UnifiedV4 defaults to True.
+    v4_rec = get_recipe("unified_v4", size="tiny", backbone="causal_transformer", compile_flex=False)
+    spec_new = v4_rec.build_model_spec(vocab_sz)
+    assert spec_new.query_surv_gated_interaction is True
+
+    legacy_dict = spec_new.to_dict()
+    legacy_dict.pop("query_surv_gated_interaction")
+    spec_legacy = ModelSpec.from_dict(legacy_dict)
+    assert spec_legacy.query_surv_gated_interaction is False
+    spec_legacy_t = ModelSpec.from_dict({**spec_legacy.to_dict(), "surv_n_targets": 4})
+    m_leg = build_model(spec_legacy_t)
+    assert isinstance(m_leg, ApolloFoundationModel) and isinstance(
+        m_leg.surv_head, ApolloQuerySurvHead
+    )
+    assert m_leg.surv_head.gated_interaction is False and m_leg.surv_head.w_q_ctx is not None
+    cdir = tmp_path / "legacy_v4_ckpt"
+    save_checkpoint(m_leg, cdir)
+    m_reloaded, _, _ = load_checkpoint(cdir)
+    assert isinstance(m_reloaded, ApolloFoundationModel) and isinstance(
+        m_reloaded.surv_head, ApolloQuerySurvHead
+    )
+    assert m_reloaded.surv_head.gated_interaction is False

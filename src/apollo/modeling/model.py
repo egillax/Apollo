@@ -221,6 +221,7 @@ class ApolloFoundationModel(nn.Module):
                         open_vocab=spec.surv_open_vocab,
                         open_vocab_weight=spec.query_surv_open_vocab_weight,
                         open_vocab_neg=spec.query_surv_open_vocab_neg,
+                        gated_interaction=spec.query_surv_gated_interaction,
                     )
                 )
             else:

@@ -70,7 +70,13 @@ def _count_non_embedding_params(model: torch.nn.Module) -> int:
         if id(p) in seen:
             continue
         seen.add(id(p))
-        if "code_emb" in name or "tail_emb" in name or "num_decile" in name or "lm_head" in name:
+        if (
+            "code_emb" in name
+            or "tail_emb" in name
+            or "tail_scale" in name
+            or "num_decile" in name
+            or "lm_head" in name
+        ):
             continue
         tot += int(p.numel())
     return tot
@@ -85,7 +91,12 @@ def _build_adamw(
         if not p.requires_grad or id(p) in seen:
             continue
         seen.add(id(p))
-        is_embedding_table = "code_emb" in name or "tail_emb" in name or "num_decile" in name
+        is_embedding_table = (
+            "code_emb" in name
+            or "tail_emb" in name
+            or "tail_scale" in name
+            or "num_decile" in name
+        )
         is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
         is_scale = "x0_res_scale" in name or "x0_in_scale" in name
         if (

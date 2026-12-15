@@ -245,7 +245,12 @@ def _split_decay_groups(
             if not p.requires_grad or id(p) in seen:
                 continue
             seen.add(id(p))
-            is_emb = "code_emb" in name or "tail_emb" in name or "num_decile" in name
+            is_emb = (
+                "code_emb" in name
+                or "tail_emb" in name
+                or "tail_scale" in name
+                or "num_decile" in name
+            )
             is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
             is_query = "queries" in name
             if p.ndim >= 2 and not is_emb and not is_bias and not is_query and weight_decay > 0.0:
@@ -285,7 +290,12 @@ def build_llrd_optimizer(
             if not p.requires_grad or id(p) in seen:
                 continue
             seen.add(id(p))
-            is_emb = "code_emb" in name or "tail_emb" in name or "num_decile" in name
+            is_emb = (
+                "code_emb" in name
+                or "tail_emb" in name
+                or "tail_scale" in name
+                or "num_decile" in name
+            )
             is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
             is_query = "queries" in name
             is_scale = "x0_res_scale" in name or "x0_in_scale" in name
@@ -2738,7 +2748,12 @@ def run_adapt(
         if use_l2_sp:
             bb_anchor: dict[int, torch.Tensor] = {}
             for name, p in clf.model.named_parameters():
-                is_emb = "code_emb" in name or "tail_emb" in name or "num_decile" in name
+                is_emb = (
+                "code_emb" in name
+                or "tail_emb" in name
+                or "tail_scale" in name
+                or "num_decile" in name
+            )
                 is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
                 is_scale = "x0_res_scale" in name or "x0_in_scale" in name
                 if p.requires_grad and p.ndim >= 2 and not is_emb and not is_bias and not is_scale:

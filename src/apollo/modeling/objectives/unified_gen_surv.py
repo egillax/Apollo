@@ -726,6 +726,8 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
 
     Computes the Tempered Composite GLM Poisson Deviance over ``[S, M, K]`` in anchor chunks
     of ``chunk_s = 512`` without ever materializing full ``[S, M, K]`` activation tensors.
+    Supports both legacy additive ``o_ctx @ q_ctx.T`` (``bin_mod=None``) and gated temporal-head
+    horizon modulation ``(o_ctx @ q_ctx.T) * bin_mod`` (``bin_mod: [M, K]``).
     """
 
     @staticmethod
@@ -743,12 +745,14 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
         null_denom: torch.Tensor,  # scalar fp32
         log_haz_min: float,
         chunk_s: int,
+        bin_mod: torch.Tensor | None,  # [M, K] fp32 or None
+        ctx_scale: float | None,
     ) -> torch.Tensor:
         s_n, k_bins, rank = u_proj.shape
         m_tot = t_proj.shape[0]
         c_dim = o_ctx_n.shape[1]
         scale_r = rank**-0.5
-        scale_c = c_dim**-0.5
+        scale_c = float(c_dim**-0.5 if ctx_scale is None else ctx_scale)
         e0 = edges[:-1].view(1, 1, k_bins)
         e1 = edges[1:].view(1, 1, k_bins)
         tw_over_md = target_weights / (float(m_tot) * float(s_n) * null_denom.clamp(min=1e-6))
@@ -761,8 +765,13 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             cc_c = c_cap[i0:i1]
             ndt_c = ndt[i0:i1]
 
-            eta = torch.einsum("skd,md->smk", u_c, t_proj) * scale_r
-            eta = eta + (o_c @ q_ctx.t()).unsqueeze(-1) * scale_c + bias.unsqueeze(0)
+            head_sc = (o_c @ q_ctx.t()) * scale_c  # [Sc, M]
+            eta_ctx = (
+                head_sc.unsqueeze(-1) * bin_mod.unsqueeze(0)
+                if bin_mod is not None
+                else head_sc.unsqueeze(-1)
+            )
+            eta = torch.einsum("skd,md->smk", u_c, t_proj) * scale_r + eta_ctx + bias.unsqueeze(0)
             eta = eta.clamp(log_haz_min, 5.0)
 
             ev_flag = torch.isfinite(ndt_c) & (ndt_c <= cc_c)
@@ -775,10 +784,21 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             total = total + (dev * tw_over_md.unsqueeze(0)).sum()
 
         ctx.save_for_backward(
-            u_proj, t_proj, o_ctx_n, q_ctx, bias, c_cap, ndt, edges, target_weights, null_denom
+            u_proj,
+            t_proj,
+            o_ctx_n,
+            q_ctx,
+            bias,
+            c_cap,
+            ndt,
+            edges,
+            target_weights,
+            null_denom,
+            bin_mod,
         )
         ctx.log_haz_min = float(log_haz_min)
         ctx.chunk_s = int(chunk_s)
+        ctx.scale_c = scale_c
         return total
 
     @staticmethod
@@ -797,12 +817,12 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             edges,
             target_weights,
             null_denom,
+            bin_mod,
         ) = ctx.saved_tensors
         s_n, k_bins, rank = u_proj.shape
         m_tot = t_proj.shape[0]
-        c_dim = o_ctx_n.shape[1]
         scale_r = rank**-0.5
-        scale_c = c_dim**-0.5
+        scale_c = float(ctx.scale_c)
         e0 = edges[:-1].view(1, 1, k_bins)
         e1 = edges[1:].view(1, 1, k_bins)
         log_haz_min = ctx.log_haz_min
@@ -818,6 +838,7 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
         d_o = torch.empty_like(o_ctx_n)
         d_q = torch.zeros_like(q_ctx)
         d_b = torch.zeros_like(bias)
+        d_bm = torch.zeros_like(bin_mod) if bin_mod is not None else None
 
         for i0 in range(0, s_n, chunk_s):
             i1 = min(s_n, i0 + chunk_s)
@@ -826,10 +847,14 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             cc_c = c_cap[i0:i1]
             ndt_c = ndt[i0:i1]
 
+            head_sc = (o_c @ q_ctx.t()) * scale_c  # [Sc, M]
+            eta_ctx = (
+                head_sc.unsqueeze(-1) * bin_mod.unsqueeze(0)
+                if bin_mod is not None
+                else head_sc.unsqueeze(-1)
+            )
             eta_raw = (
-                torch.einsum("skd,md->smk", u_c, t_proj) * scale_r
-                + (o_c @ q_ctx.t()).unsqueeze(-1) * scale_c
-                + bias.unsqueeze(0)
+                torch.einsum("skd,md->smk", u_c, t_proj) * scale_r + eta_ctx + bias.unsqueeze(0)
             )
             in_clamp = (eta_raw > log_haz_min) & (eta_raw < 5.0)
             eta = eta_raw.clamp(log_haz_min, 5.0)
@@ -846,11 +871,16 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             d_b.add_(d_eta.sum(dim=0))
             d_u[i0:i1] = torch.einsum("smk,md->skd", d_eta, t_proj) * scale_r
             d_t.add_(torch.einsum("smk,skd->md", d_eta, u_c) * scale_r)
-            d_eta_sm = d_eta.sum(dim=-1)  # [Sc, M]
-            d_o[i0:i1] = (d_eta_sm @ q_ctx) * scale_c
-            d_q.add_((d_eta_sm.t() @ o_c) * scale_c)
+            if bin_mod is not None:
+                assert d_bm is not None
+                d_bm.add_(torch.einsum("smk,sm->mk", d_eta, head_sc))
+                d_head = (d_eta * bin_mod.unsqueeze(0)).sum(dim=-1)  # [Sc, M]
+            else:
+                d_head = d_eta.sum(dim=-1)  # [Sc, M]
+            d_o[i0:i1] = (d_head @ q_ctx) * scale_c
+            d_q.add_((d_head.t() @ o_c) * scale_c)
 
-        return (d_u, d_t, d_o, d_q, d_b, None, None, None, None, None, None, None)
+        return (d_u, d_t, d_o, d_q, d_b, None, None, None, None, None, None, None, d_bm, None)
 
 
 class ApolloQuerySurvHead(nn.Module):
@@ -894,6 +924,7 @@ class ApolloQuerySurvHead(nn.Module):
         open_vocab: bool = True,
         open_vocab_weight: float = 0.25,
         open_vocab_neg: int = 256,
+        gated_interaction: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -907,6 +938,7 @@ class ApolloQuerySurvHead(nn.Module):
         self.open_vocab = bool(open_vocab)
         self.open_vocab_weight = float(open_vocab_weight)
         self.open_vocab_neg = int(open_vocab_neg)
+        self.gated_interaction = bool(gated_interaction)
         self._h_max = float(edges_days[-1])
 
         self.register_buffer(
@@ -955,16 +987,52 @@ class ApolloQuerySurvHead(nn.Module):
             self.pooler.ctx_dim + h_last_dim + self.time_cond_dim + 2 * self.pooler.n_queries
         )
 
-        # Query-conditioned hazard scorer (factorized rank R + direct ctx-query bridge)
+        # Query-conditioned hazard scorer (factorized rank R + ctx-query bridge)
         self.tail_emb = nn.Embedding(int(n_tail_roles), self.hidden_size)
         nn.init.zeros_(self.tail_emb.weight)
         self.concept_norm = RMSNorm(self.hidden_size)
         self.w_e = nn.Linear(self.hidden_size, self.rank, bias=False)
-        self.w_q_ctx = nn.Linear(self.hidden_size, self.pooler.ctx_dim, bias=False)
         self.w_u = nn.Linear(self.z_dim, self.n_bins * self.rank, bias=False)
         nn.init.normal_(self.w_e.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.w_q_ctx.weight, mean=0.0, std=0.01)
         nn.init.normal_(self.w_u.weight, mean=0.0, std=0.02)
+
+        if self.gated_interaction:
+            # Multiplicative (code, tail) FiLM + residual SiLU query MLP + gated temporal-head
+            # mixture with per-horizon modulation (eliminates additive lab-quintile collapse).
+            self.tail_scale: nn.Embedding | None = nn.Embedding(
+                int(n_tail_roles), self.hidden_size
+            )
+            nn.init.zeros_(self.tail_scale.weight)
+            q_mid = min(512, self.hidden_size)
+            self.q_mlp_up: nn.Linear | None = nn.Linear(self.hidden_size, q_mid, bias=False)
+            self.q_mlp_down: nn.Linear | None = nn.Linear(q_mid, self.hidden_size, bias=False)
+            self.q_out_norm: RMSNorm | None = RMSNorm(self.hidden_size)
+            nn.init.normal_(self.q_mlp_up.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.q_mlp_down.weight)
+            self.w_head_gate: nn.Linear | None = nn.Linear(
+                self.hidden_size, self.pooler.n_queries, bias=True
+            )
+            self.w_head_v: nn.Linear | None = nn.Linear(
+                self.hidden_size, self.pooler.d_v, bias=False
+            )
+            self.w_head_bin: nn.Linear | None = nn.Linear(
+                self.hidden_size, self.n_bins, bias=False
+            )
+            nn.init.normal_(self.w_head_gate.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.w_head_gate.bias)
+            nn.init.zeros_(self.w_head_v.weight)
+            nn.init.zeros_(self.w_head_bin.weight)
+            self.w_q_ctx: nn.Linear | None = None
+        else:
+            self.tail_scale = None
+            self.q_mlp_up = None
+            self.q_mlp_down = None
+            self.q_out_norm = None
+            self.w_head_gate = None
+            self.w_head_v = None
+            self.w_head_bin = None
+            self.w_q_ctx = nn.Linear(self.hidden_size, self.pooler.ctx_dim, bias=False)
+            nn.init.normal_(self.w_q_ctx.weight, mean=0.0, std=0.01)
 
         self.bias = nn.Parameter(
             torch.full((self.n_targets, self.n_bins), -8.0, dtype=torch.float32)
@@ -1082,6 +1150,55 @@ class ApolloQuerySurvHead(nn.Module):
         with torch.amp.autocast(device_type=z_base.device.type, enabled=False):
             return self.w_u(z_base.float()).view(s_n, self.n_bins, self.rank)
 
+    def _compose_query_emb(
+        self, code_embs: torch.Tensor, tail_ids: torch.Tensor | int
+    ) -> torch.Tensor:
+        """Compose concept and lab-stratum embeddings (FiLM when ``gated_interaction=True``)."""
+        c_f = code_embs.float()
+        if isinstance(tail_ids, int):
+            t_b = self.tail_emb.weight[tail_ids].float()
+            if c_f.ndim == 2:
+                t_b = t_b.unsqueeze(0)
+            if self.gated_interaction and self.tail_scale is not None:
+                t_s = self.tail_scale.weight[tail_ids].float()
+                if c_f.ndim == 2:
+                    t_s = t_s.unsqueeze(0)
+                return c_f * (1.0 + t_s) + t_b
+            return c_f + t_b
+        t_b = self.tail_emb(tail_ids).float()
+        if self.gated_interaction and self.tail_scale is not None:
+            t_s = self.tail_scale(tail_ids).float()
+            return c_f * (1.0 + t_s) + t_b
+        return c_f + t_b
+
+    def _project_queries(
+        self, query_embs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, float]:
+        """Project query embeddings ``[Q, H]`` -> ``(t_proj, w_q, bin_mod, ctx_scale)``."""
+        e_n = self.concept_norm(query_embs.float())
+        if self.gated_interaction:
+            assert (
+                self.q_mlp_up is not None
+                and self.q_mlp_down is not None
+                and self.q_out_norm is not None
+                and self.w_head_gate is not None
+                and self.w_head_v is not None
+                and self.w_head_bin is not None
+            )
+            e_q = self.q_out_norm(e_n + self.q_mlp_down(F.silu(self.q_mlp_up(e_n))))
+            t_proj = self.w_e(e_q).float()
+            gamma = F.softmax(self.w_head_gate(e_q).float(), dim=-1)  # [Q, K_q]
+            q_v = self.w_head_v(e_q).float()  # [Q, d_v]
+            w_q = (gamma.unsqueeze(-1) * q_v.unsqueeze(1)).reshape(
+                e_q.shape[0], self.pooler.ctx_dim
+            )
+            bin_mod = 1.0 + torch.tanh(self.w_head_bin(e_q).float())  # [Q, K], init=1.0
+            return t_proj, w_q, bin_mod, float(self.pooler.d_v**-0.5)
+        assert self.w_q_ctx is not None
+        t_proj = self.w_e(e_n).float()
+        q_ctx = self.w_q_ctx(e_n).float()
+        return t_proj, q_ctx, None, float(self.pooler.ctx_dim**-0.5)
+
     def score_queries_from_u(
         self,
         u_proj: torch.Tensor,
@@ -1091,12 +1208,16 @@ class ApolloQuerySurvHead(nn.Module):
     ) -> torch.Tensor:
         """Score query embeddings ``[Q, H]`` against ``(u_proj, o_ctx_n)`` -> ``[S, Q, K]``."""
         with torch.amp.autocast(device_type=u_proj.device.type, enabled=False):
-            e_n = self.concept_norm(query_embs.float())
-            t_proj = self.w_e(e_n).float()
-            q_ctx = self.w_q_ctx(e_n).float()
+            t_proj, w_q, bin_mod, scale_c = self._project_queries(query_embs)
+            head_sc = (o_ctx_n.float() @ w_q.t()) * scale_c  # [S, Q]
+            eta_ctx = (
+                head_sc.unsqueeze(-1) * bin_mod.unsqueeze(0)
+                if bin_mod is not None
+                else head_sc.unsqueeze(-1)
+            )
             eta = (
                 torch.einsum("skd,qd->sqk", u_proj.float(), t_proj) * (self.rank**-0.5)
-                + (o_ctx_n.float() @ q_ctx.t()).unsqueeze(-1) * (self.pooler.ctx_dim**-0.5)
+                + eta_ctx
                 + base_log_haz.float().unsqueeze(0)
             )
             return eta.clamp(self.log_haz_min, 5.0)
@@ -1138,13 +1259,11 @@ class ApolloQuerySurvHead(nn.Module):
         u_proj = self._project_u(z_base)
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            e_core = (
-                self._get_code_emb(self.target_code_ids, code_emb_weight).float()
-                + self.tail_emb(self.target_tail_ids).float()
+            e_core = self._compose_query_emb(
+                self._get_code_emb(self.target_code_ids, code_emb_weight),
+                self.target_tail_ids,
             )
-            e_core_n = self.concept_norm(e_core)
-            t_proj = self.w_e(e_core_n).float()
-            q_ctx = self.w_q_ctx(e_core_n).float()
+            t_proj, w_q, bin_mod, scale_c = self._project_queries(e_core)
 
             c_cap = batch.surv_c_days.float().clamp(min=1e-4, max=self._h_max).unsqueeze(-1)
             ndt = batch.surv_next_dt.float()
@@ -1152,7 +1271,7 @@ class ApolloQuerySurvHead(nn.Module):
                 u_proj,
                 t_proj,
                 o_ctx_n,
-                q_ctx,
+                w_q,
                 self.bias.float(),
                 c_cap,
                 ndt,
@@ -1161,6 +1280,8 @@ class ApolloQuerySurvHead(nn.Module):
                 self.null_denom.float(),
                 self.log_haz_min,
                 512,
+                bin_mod,
+                scale_c,
             )
 
             loss_tail = loss_core * 0.0 + self.tail_bin_bias.sum() * 0.0
@@ -1176,19 +1297,16 @@ class ApolloQuerySurvHead(nn.Module):
                     c_i = batch.surv_tail_pos_c
                     dt_i = batch.surv_tail_pos_dt
                     assert c_i is not None and dt_i is not None
-                    e_pos = self._get_code_emb(c_i, code_emb_weight).float() + self.tail_emb.weight[
-                        0
-                    ].float().unsqueeze(0)
-                    e_pos_n = self.concept_norm(e_pos)
-                    t_p = self.w_e(e_pos_n).float()
-                    q_p = self.w_q_ctx(e_pos_n).float()
+                    e_pos = self._compose_query_emb(self._get_code_emb(c_i, code_emb_weight), 0)
+                    t_p, w_qp, bm_p, scale_p = self._project_queries(e_pos)
                     base_p = self.tail_null_log_haz[c_i].unsqueeze(
                         -1
                     ) + self.tail_bin_bias.float().unsqueeze(0)
+                    h_sc_p = (o_ctx_n[s_i] * w_qp).sum(dim=-1, keepdim=True) * scale_p
+                    eta_ctx_p = h_sc_p * bm_p if bm_p is not None else h_sc_p
                     eta_p = (
                         torch.einsum("pkd,pd->pk", u_proj[s_i], t_p) * (self.rank**-0.5)
-                        + (o_ctx_n[s_i] * q_p).sum(dim=-1, keepdim=True)
-                        * (self.pooler.ctx_dim**-0.5)
+                        + eta_ctx_p
                         + base_p
                     ).clamp(self.log_haz_min, 5.0)
                     with torch.no_grad():
@@ -1212,9 +1330,7 @@ class ApolloQuerySurvHead(nn.Module):
                     self.tail_sample_prob_v, num_samples=k_neg, replacement=True
                 )
                 neg_q = self.tail_sample_prob_v[neg_codes].clamp(min=1e-9)
-                e_neg = self._get_code_emb(
-                    neg_codes, code_emb_weight
-                ).float() + self.tail_emb.weight[0].float().unsqueeze(0)
+                e_neg = self._compose_query_emb(self._get_code_emb(neg_codes, code_emb_weight), 0)
                 base_neg = self.tail_null_log_haz[neg_codes].unsqueeze(
                     -1
                 ) + self.tail_bin_bias.float().unsqueeze(0)
@@ -1287,7 +1403,7 @@ class ApolloQuerySurvHead(nn.Module):
             max_tail_role = int(self.tail_emb.num_embeddings) - 1
             for cid, tid in target_pairs:
                 ci, ti = int(cid), min(max(0, int(tid)), max_tail_role)
-                e_vec = code_emb_weight[ci].float() + self.tail_emb.weight[ti].float()
+                e_vec = self._compose_query_emb(code_emb_weight[ci], ti)
                 q_embs.append(e_vec)
                 slot = slot_lookup.get((ci, ti))
                 if slot is not None:
@@ -1310,9 +1426,9 @@ class ApolloQuerySurvHead(nn.Module):
                 ]
                 if d_slots_keep:
                     d_slots = torch.tensor(d_slots_keep, device=dev, dtype=torch.long)
-                    e_d = (
-                        code_emb_weight[self.target_code_ids[d_slots]].float()
-                        + self.tail_emb(self.target_tail_ids[d_slots]).float()
+                    e_d = self._compose_query_emb(
+                        code_emb_weight[self.target_code_ids[d_slots]],
+                        self.target_tail_ids[d_slots],
                     )
                     b_d = self.bias[d_slots].float()
                     lam_d = torch.exp(self.score_queries_from_u(u_proj, o_ctx_n, e_d, b_d))
@@ -1342,9 +1458,9 @@ class ApolloQuerySurvHead(nn.Module):
                 target_slots=list(range(lam_q.shape[1])),
             )
 
-        e_core = (
-            code_emb_weight[self.target_code_ids].float()
-            + self.tail_emb(self.target_tail_ids).float()
+        e_core = self._compose_query_emb(
+            code_emb_weight[self.target_code_ids],
+            self.target_tail_ids,
         )
         lam = torch.exp(self.score_queries_from_u(u_proj, o_ctx_n, e_core, self.bias.float()))
         return pe_hazards_to_risk(
