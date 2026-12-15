@@ -2208,7 +2208,7 @@ def run_adapt(
             readout_kind == "prompt_probe"
             and isinstance(surv_h, ApolloQuerySurvHead)
             and clf.prompt_head is not None
-            and len(ds["train"]) <= 250_000
+            and len(ds["train"]) <= 500_000
         )
         u_ho_c: torch.Tensor | None = None
         o_ho_c: torch.Tensor | None = None

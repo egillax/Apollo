@@ -94,12 +94,96 @@ def causal_lm_loss(
     return loss, float(n_k)
 
 
+class ClmbrInputEmbedding(nn.Module):
+    """FEMR-faithful flat CLMBR-T input embedding (10-decile numerics + demographics + age)."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        hidden_size: int,
+        *,
+        tied_output: bool = False,
+    ) -> None:
+        super().__init__()
+        self.vocab_size = int(vocab_size)
+        self.hidden_size = int(hidden_size)
+        self.code_emb = nn.Embedding(self.vocab_size, self.hidden_size, padding_idx=PAD_ID)
+        self.num_decile_emb = nn.Embedding(10, self.hidden_size)
+        self.num_decile_scale = nn.Embedding(10, self.hidden_size)
+        self.patient_proj = nn.Linear(5, self.hidden_size, bias=True)
+        self.age_proj = nn.Linear(2, self.hidden_size, bias=False)
+        self.in_norm = RMSNorm(self.hidden_size)
+
+        if tied_output:
+            # Keep small unit scale if weight-tied to lm_head (prevents step-0 logit explosion)
+            nn.init.normal_(self.code_emb.weight, mean=0.0, std=0.02)
+            nn.init.normal_(self.num_decile_emb.weight, mean=0.0, std=0.02)
+            nn.init.normal_(self.num_decile_scale.weight, mean=0.0, std=0.02)
+            nn.init.normal_(self.patient_proj.weight, mean=0.0, std=0.02)
+            nn.init.normal_(self.age_proj.weight, mean=0.0, std=0.02)
+        else:
+            # Match FEMR transformer.py:170 TruncatedNormal(stddev=1.0) before RMSNorm
+            nn.init.trunc_normal_(self.code_emb.weight, mean=0.0, std=1.0, a=-2.0, b=2.0)
+            nn.init.trunc_normal_(self.num_decile_emb.weight, mean=0.0, std=0.5, a=-1.0, b=1.0)
+            nn.init.trunc_normal_(self.num_decile_scale.weight, mean=0.0, std=0.25, a=-0.5, b=0.5)
+            nn.init.trunc_normal_(self.patient_proj.weight, mean=0.0, std=0.25, a=-0.5, b=0.5)
+            nn.init.trunc_normal_(self.age_proj.weight, mean=0.0, std=0.25, a=-0.5, b=0.5)
+        nn.init.zeros_(self.patient_proj.bias)
+        with torch.no_grad():
+            self.code_emb.weight[PAD_ID].zero_()
+
+    def forward(self, batch: PackedBatch, c_t: torch.Tensor | None = None) -> torch.Tensor:
+        """Embed packed clinical codes with 10-decile lab values, sex/demographics, and age."""
+        del c_t
+        codes = batch.code
+        x = self.code_emb(codes)
+        is_num = batch.has_num > 0.5
+
+        # 1. FEMR 10-bin empirical decile modulation on numeric measurements
+        decile_id = (batch.num_q.float().clamp(0.0, 1.0 - 1e-6) * 10.0).long().clamp(0, 9)
+        num_mod = x * (1.0 + self.num_decile_scale(decile_id).to(x.dtype)) + self.num_decile_emb(
+            decile_id
+        ).to(x.dtype)
+        x = torch.where(is_num.unsqueeze(-1), num_mod, x)
+
+        # 2. Static demographics (sex, baseline age, pre-window density) on [PATIENT] prefix token
+        if batch.patient_feats is not None:
+            b_sz = int(batch.last_idx.numel())
+            doc_starts = batch.cu_seqlens[:b_sz]
+            pf_in = (
+                batch.patient_feats
+                if torch.is_autocast_enabled(batch.patient_feats.device.type)
+                else batch.patient_feats.to(self.patient_proj.weight.dtype)
+            )
+            p_emb = self.patient_proj(pf_in).to(x.dtype)
+            delta_p = torch.zeros_like(x)
+            delta_p[0, doc_starts] = p_emb
+            x = x + delta_p
+
+        # 3. Quadratic continuous age conditioning on all non-padding tokens
+        non_pad = (codes != PAD_ID).unsqueeze(-1)
+        norm_age = (batch.age_yrs.float().clamp(0.0, 120.0) - 50.0) / 25.0
+        age_feats = torch.stack([norm_age, norm_age * norm_age], dim=-1)
+        af_in = (
+            age_feats
+            if torch.is_autocast_enabled(age_feats.device.type)
+            else age_feats.to(self.age_proj.weight.dtype)
+        )
+        x = x + torch.where(non_pad, self.age_proj(af_in).to(x.dtype), torch.zeros_like(x))
+
+        x = self.in_norm(x)
+        if x.is_cuda and torch.is_autocast_enabled("cuda"):
+            x = x.to(torch.get_autocast_dtype("cuda"))
+        return x
+
+
 class CausalLMFoundationModel(nn.Module):
     """Autoregressive causal decoder foundation model for CLMBR-T, CEHR-GPT, and ETHOS/MEICAR."""
 
     def __init__(self, spec: ModelSpec) -> None:
         super().__init__()
         self.spec = spec
+        is_clmbr = spec.recipe_name == "clmbr_t"
         # Only instantiate time_plr when the backbone actually consumes c_t (prevents DDP unused
         # parameter crashes on causal_transformer baselines).
         self.time_plr: TimePLR | None = (
@@ -107,13 +191,38 @@ class CausalLMFoundationModel(nn.Module):
             if (spec.backbone == "hybrid_gdn2" and spec.use_ada_rmsnorm)
             else None
         )
-        self.input_emb = TokenInputEmbedding(spec.vocab_size, spec.hidden_size)
+        self.input_emb: TokenInputEmbedding | ClmbrInputEmbedding = (
+            ClmbrInputEmbedding(
+                spec.vocab_size,
+                spec.hidden_size,
+                tied_output=(not spec.untie_lm_head),
+            )
+            if is_clmbr
+            else TokenInputEmbedding(spec.vocab_size, spec.hidden_size)
+        )
         self.backbone = build_backbone(spec)
         self.lm_head = nn.Linear(spec.hidden_size, spec.vocab_size, bias=False)
         if not spec.untie_lm_head:
             self.lm_head.weight = self.input_emb.code_emb.weight
         else:
             nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
+        self.lm_bias: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(spec.vocab_size, dtype=torch.float32)) if is_clmbr else None
+        )
+        # Exact FEMR (code, decile) chain-rule factorization P(c, d | h) = P(c | h) * P(d | h, c)
+        if is_clmbr:
+            dec_hid = max(64, spec.hidden_size // 2)
+            self.decile_code_proj: nn.Linear | None = nn.Linear(
+                spec.hidden_size, spec.hidden_size, bias=False
+            )
+            self.decile_head: nn.Sequential | None = nn.Sequential(
+                nn.Linear(spec.hidden_size, dec_hid),
+                nn.SiLU(),
+                nn.Linear(dec_hid, 10),
+            )
+        else:
+            self.decile_code_proj = None
+            self.decile_head = None
         self.surv_head: nn.Module | None = None
 
     @overload
@@ -130,38 +239,47 @@ class CausalLMFoundationModel(nn.Module):
         """Encode a packed token sequence into contextual hidden states ``[1, T, H]``."""
         c_t = self.time_plr(batch.dt_min, batch.age_yrs) if self.time_plr is not None else None
         x0 = self.input_emb(batch, c_t)
+        age_days = batch.age_days if batch.age_days is not None else batch.age_yrs.float() * 365.25
         h = self.backbone.forward_packed(
             x0,
             time_min=batch.time_min,
-            ts_pos_id=batch.position_ids,
+            ts_pos_id=batch.ts_pos_id,
             cu_seqlens=batch.cu_seqlens,
             doc_ids=batch.doc_id,
             c_t=c_t,
             dt_min=batch.dt_min,
             is_prefix_1d=batch.is_prefix[0],
+            age_days=age_days,
         )
         if return_x0:
             return h, x0
         return h
 
     def forward(
-        self, batch: PackedBatch, *, surv_weight: float = 0.0
+        self, batch: PackedBatch, *, surv_weight: float = 0.0, return_metrics: bool = True
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """DDP-compatible pretraining forward entrypoint."""
-        return self.pretrain_loss(batch, surv_weight=surv_weight)
+        return self.pretrain_loss(batch, surv_weight=surv_weight, return_metrics=return_metrics)
 
     def pretrain_loss(
-        self, batch: PackedBatch, *, surv_weight: float = 0.0
+        self, batch: PackedBatch, *, surv_weight: float = 0.0, return_metrics: bool = True
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Compute pure causal next-token cross-entropy loss (chunked FP32 CE)."""
+        """Compute masked causal next-token CE (+ conditional 10-decile CE for CLMBR-T)."""
         del surv_weight
         h = self.encode(batch)
         h_in = h[0, :-1]
         tgt = batch.code[0, 1:]
-        keep = (tgt != PAD_ID) & (batch.position_ids[0, 1:] != 0) & (~batch.is_prefix[0, 1:])
-        n_k = int(keep.sum().item())
+        same_doc = batch.doc_id[1:] == batch.doc_id[:-1]
+        keep = (tgt >= 3) & same_doc & (batch.position_ids[0, 1:] != 0) & (~batch.is_prefix[0, 1:])
+        h_k = h_in[keep]
+        tgt_k = tgt[keep]
+        n_k = int(h_k.shape[0])
         if n_k == 0:
-            zero = zero_params_touch(h, self.lm_head)
+            zero = zero_params_touch(
+                h, self.lm_head, self.lm_bias, self.decile_code_proj, self.decile_head
+            )
+            if not return_metrics:
+                return zero, {"n_tok": 0.0}
             return zero, {
                 "loss_total": 0.0,
                 "loss_event": 0.0,
@@ -171,13 +289,57 @@ class CausalLMFoundationModel(nn.Module):
                 "loss_surv": 0.0,
                 "n_tok": 0.0,
             }
-        loss_code = chunked_lm_cross_entropy_sum(self.lm_head, h_in[keep], tgt[keep]) / float(n_k)
+        loss_code = chunked_lm_cross_entropy_sum(
+            self.lm_head,
+            h_k,
+            tgt_k,
+            bias=self.lm_bias,
+            mask_special_ids=3,
+        ) / float(n_k)
+
+        loss_total = loss_code
+        ce_dec_sum: torch.Tensor | None = None
+        n_num = 0
+        if self.decile_head is not None and self.decile_code_proj is not None:
+            num_k = batch.has_num[0, 1:][keep] > 0.5
+            h_num = h_k[num_k]
+            n_num = int(h_num.shape[0])
+            if n_num > 0:
+                c_emb_num = self.input_emb.code_emb(tgt_k[num_k])
+                d_tgt = (
+                    (batch.num_q[0, 1:][keep][num_k].float().clamp(0.0, 1.0 - 1e-6) * 10.0)
+                    .long()
+                    .clamp(0, 9)
+                )
+                c_in = (
+                    c_emb_num
+                    if torch.is_autocast_enabled(c_emb_num.device.type)
+                    else c_emb_num.to(self.decile_code_proj.weight.dtype)
+                )
+                c_proj = self.decile_code_proj(c_in)
+                d_in = F.silu(h_num.to(c_proj.dtype) + c_proj)
+                first_lin = self.decile_head[0]
+                assert isinstance(first_lin, nn.Linear)
+                if not torch.is_autocast_enabled(d_in.device.type):
+                    d_in = d_in.to(first_lin.weight.dtype)
+                d_logits = self.decile_head(d_in).float()
+                ce_dec_sum = F.cross_entropy(d_logits, d_tgt, reduction="sum")
+                loss_total = loss_code + ce_dec_sum / float(n_k)
+            else:
+                loss_total = loss_code + zero_params_touch(
+                    h, self.decile_code_proj, self.decile_head
+                )
+
+        if not return_metrics:
+            return loss_total, {"n_tok": float(n_k)}
+        lt = float(loss_total.detach())
         lc = float(loss_code.detach())
-        return loss_code, {
-            "loss_total": lc,
-            "loss_event": lc,
+        lv = float(ce_dec_sum.detach()) / float(n_num) if (ce_dec_sum is not None and n_num > 0) else 0.0
+        return loss_total, {
+            "loss_total": lt,
+            "loss_event": lt,
             "loss_code": lc,
-            "loss_val": 0.0,
+            "loss_val": lv,
             "loss_dt": 0.0,
             "loss_surv": 0.0,
             "n_tok": float(n_k),
@@ -207,6 +369,36 @@ class CausalLMFoundationModel(nn.Module):
         codes = [int(x) for x in np.asarray(prefix_item["code"]).tolist()]
         t_min = [float(x) for x in np.asarray(prefix_item["time_min"]).tolist()]
         is_pref = [bool(x) for x in np.asarray(prefix_item["is_prefix"]).tolist()]
+        ln0 = len(codes)
+        pred_age = float(prefix_item.get("pred_age_yrs", 50.0))
+        num_q_l = (
+            [float(x) for x in np.asarray(prefix_item["num_q"]).tolist()]
+            if "num_q" in prefix_item
+            else [0.0] * ln0
+        )
+        has_num_l = (
+            [float(x) for x in np.asarray(prefix_item["has_num"]).tolist()]
+            if "has_num" in prefix_item
+            else [0.0] * ln0
+        )
+        age_yrs_l = (
+            [float(x) for x in np.asarray(prefix_item["age_yrs"]).tolist()]
+            if "age_yrs" in prefix_item
+            else [pred_age] * ln0
+        )
+        age_days_l = (
+            [float(x) for x in np.asarray(prefix_item["age_days"]).tolist()]
+            if "age_days" in prefix_item
+            else [a * 365.25 for a in age_yrs_l]
+        )
+        ts_pos_l = (
+            [int(x) for x in np.asarray(prefix_item["ts_pos_id"]).tolist()]
+            if "ts_pos_id" in prefix_item
+            else list(range(ln0))
+        )
+        p_feats = np.asarray(
+            prefix_item.get("patient_feats", np.zeros(5, dtype=np.float32)), dtype=np.float32
+        )
         n_pref = 0
         while n_pref < len(is_pref) and is_pref[n_pref]:
             n_pref += 1
@@ -254,8 +446,17 @@ class CausalLMFoundationModel(nn.Module):
                 keep_tail = max(1, max_ctx - n_pref)
                 tail_t = t_min[-keep_tail:]
                 base_t = tail_t[0] if tail_t else 0.0
+                base_p = ts_pos_l[-keep_tail] if ts_pos_l else 0
                 codes = [*codes[:n_pref], *codes[-keep_tail:]]
                 t_min = [*([0.0] * n_pref), *(max(0.0, t - base_t) for t in tail_t)]
+                num_q_l = [*num_q_l[:n_pref], *num_q_l[-keep_tail:]]
+                has_num_l = [*has_num_l[:n_pref], *has_num_l[-keep_tail:]]
+                age_yrs_l = [*age_yrs_l[:n_pref], *age_yrs_l[-keep_tail:]]
+                age_days_l = [*age_days_l[:n_pref], *age_days_l[-keep_tail:]]
+                ts_pos_l = [
+                    *list(range(n_pref)),
+                    *(max(0, p - base_p) + n_pref for p in ts_pos_l[-keep_tail:]),
+                ]
                 is_pref = [*([True] * n_pref), *([False] * keep_tail)]
 
             ln = len(codes)
@@ -265,17 +466,16 @@ class CausalLMFoundationModel(nn.Module):
                 dt_arr[1:] = np.maximum(0.0, t_arr[1:] - t_arr[:-1])
             item = {
                 "code": np.array(codes, dtype=np.int64),
-                "num_q": np.zeros(ln, dtype=np.float32),
+                "num_q": np.array(num_q_l, dtype=np.float32),
                 "num_z": np.zeros(ln, dtype=np.float32),
-                "has_num": np.zeros(ln, dtype=np.float32),
-                "age_yrs": np.full(
-                    ln, float(prefix_item.get("pred_age_yrs", 50.0)), dtype=np.float32
-                ),
+                "has_num": np.array(has_num_l, dtype=np.float32),
+                "age_yrs": np.array(age_yrs_l, dtype=np.float32),
+                "age_days": np.array(age_days_l, dtype=np.float32),
                 "dt_min": dt_arr,
                 "time_min": t_arr,
-                "ts_pos_id": np.arange(ln, dtype=np.int64),
+                "ts_pos_id": np.array(ts_pos_l, dtype=np.int64),
                 "is_prefix": np.array(is_pref, dtype=bool),
-                "patient_feats": np.zeros(5, dtype=np.float32),
+                "patient_feats": p_feats,
             }
             pad_len = pow2_pad_len(ln, min_pad=128, max_pad=max_ctx)
             batch = collate_packed([item], fixed_total_len=pad_len).to(dev)
@@ -285,6 +485,8 @@ class CausalLMFoundationModel(nn.Module):
                 h = self.encode(batch)
             h_last = h[0, batch.last_idx]
             logits = self.lm_head(h_last.to(self.lm_head.weight.dtype)).float()[0]
+            if self.lm_bias is not None:
+                logits = logits + self.lm_bias.float()
             step_valid = base_valid
             snap_floor_dt = 0.0
             if (
@@ -314,7 +516,13 @@ class CausalLMFoundationModel(nn.Module):
             if (not has_dt_tokens) or in_open_visit or elapsed_from_last >= pred_gap:
                 gen_tokens.append(tok)
             codes.append(tok)
-            t_min.append((t_min[-1] if t_min else 0.0) + max(0.0, dt_step))
+            dt_pos = max(0.0, dt_step)
+            t_min.append((t_min[-1] if t_min else 0.0) + dt_pos)
+            num_q_l.append(0.0)
+            has_num_l.append(0.0)
+            age_yrs_l.append(min(120.0, (age_yrs_l[-1] if age_yrs_l else pred_age) + dt_pos / 525949.2))
+            age_days_l.append((age_days_l[-1] if age_days_l else pred_age * 365.25) + dt_pos / 1440.0)
+            ts_pos_l.append((ts_pos_l[-1] + (1 if dt_pos > 0.0 else 0)) if ts_pos_l else 0)
             is_pref.append(False)
             if tok in stop_set:
                 stopped = True
@@ -434,12 +642,41 @@ class CausalLMFoundationModel(nn.Module):
                 base_codes = [int(x) for x in np.asarray(src["code"]).tolist()]
                 base_t = [float(x) for x in np.asarray(src["time_min"]).tolist()]
                 base_pref = [bool(x) for x in np.asarray(src["is_prefix"]).tolist()]
+                ln0 = len(base_codes)
                 n_pref = 0
                 while n_pref < len(base_pref) and base_pref[n_pref]:
                     n_pref += 1
                 n_pref = max(1, min(n_pref, max_ctx - 1))
                 pg = max(0.0, float(src.get("pred_gap_min", 0.0)))
                 pred_age = float(src.get("pred_age_yrs", 50.0))
+                base_q = (
+                    [float(x) for x in np.asarray(src["num_q"]).tolist()]
+                    if "num_q" in src
+                    else [0.0] * ln0
+                )
+                base_hv = (
+                    [float(x) for x in np.asarray(src["has_num"]).tolist()]
+                    if "has_num" in src
+                    else [0.0] * ln0
+                )
+                base_age = (
+                    [float(x) for x in np.asarray(src["age_yrs"]).tolist()]
+                    if "age_yrs" in src
+                    else [pred_age] * ln0
+                )
+                base_age_d = (
+                    [float(x) for x in np.asarray(src["age_days"]).tolist()]
+                    if "age_days" in src
+                    else [a * 365.25 for a in base_age]
+                )
+                base_ts = (
+                    [int(x) for x in np.asarray(src["ts_pos_id"]).tolist()]
+                    if "ts_pos_id" in src
+                    else list(range(ln0))
+                )
+                pf = np.asarray(
+                    src.get("patient_feats", np.zeros(5, dtype=np.float32)), dtype=np.float32
+                )
                 open_v = bool(
                     visit_end_token_id is not None
                     and len(base_codes) > n_pref
@@ -450,6 +687,12 @@ class CausalLMFoundationModel(nn.Module):
                         {
                             "codes": list(base_codes),
                             "t_min": list(base_t),
+                            "num_q": list(base_q),
+                            "has_num": list(base_hv),
+                            "age_yrs": list(base_age),
+                            "age_days": list(base_age_d),
+                            "ts_pos": list(base_ts),
+                            "p_feats": pf,
                             "is_pref": list(base_pref),
                             "n_pref": n_pref,
                             "pred_gap": pg,
@@ -479,8 +722,17 @@ class CausalLMFoundationModel(nn.Module):
                         keep_tail = max(1, max_ctx - n_pref)
                         tail_t = st["t_min"][-keep_tail:]
                         base_t = tail_t[0] if tail_t else 0.0
+                        base_p = st["ts_pos"][-keep_tail] if st["ts_pos"] else 0
                         st["codes"] = [*codes[:n_pref], *codes[-keep_tail:]]
                         st["t_min"] = [*([0.0] * n_pref), *(max(0.0, t - base_t) for t in tail_t)]
+                        st["num_q"] = [*st["num_q"][:n_pref], *st["num_q"][-keep_tail:]]
+                        st["has_num"] = [*st["has_num"][:n_pref], *st["has_num"][-keep_tail:]]
+                        st["age_yrs"] = [*st["age_yrs"][:n_pref], *st["age_yrs"][-keep_tail:]]
+                        st["age_days"] = [*st["age_days"][:n_pref], *st["age_days"][-keep_tail:]]
+                        st["ts_pos"] = [
+                            *list(range(n_pref)),
+                            *(max(0, p - base_p) + n_pref for p in st["ts_pos"][-keep_tail:]),
+                        ]
                         st["is_pref"] = [*([True] * n_pref), *([False] * keep_tail)]
                         codes = st["codes"]
                     ln = len(codes)
@@ -491,15 +743,16 @@ class CausalLMFoundationModel(nn.Module):
                     items_act.append(
                         {
                             "code": np.array(codes, dtype=np.int64),
-                            "num_q": np.zeros(ln, dtype=np.float32),
+                            "num_q": np.array(st["num_q"], dtype=np.float32),
                             "num_z": np.zeros(ln, dtype=np.float32),
-                            "has_num": np.zeros(ln, dtype=np.float32),
-                            "age_yrs": np.full(ln, st["pred_age"], dtype=np.float32),
+                            "has_num": np.array(st["has_num"], dtype=np.float32),
+                            "age_yrs": np.array(st["age_yrs"], dtype=np.float32),
+                            "age_days": np.array(st["age_days"], dtype=np.float32),
                             "dt_min": dt_arr,
                             "time_min": t_arr,
-                            "ts_pos_id": np.arange(ln, dtype=np.int64),
+                            "ts_pos_id": np.array(st["ts_pos"], dtype=np.int64),
                             "is_prefix": np.array(st["is_pref"], dtype=bool),
-                            "patient_feats": np.zeros(5, dtype=np.float32),
+                            "patient_feats": st["p_feats"],
                         }
                     )
 
@@ -533,6 +786,8 @@ class CausalLMFoundationModel(nn.Module):
                         h = self.encode(batch)
                     h_last = h[0, batch.last_idx]
                     logits = self.lm_head(h_last.to(self.lm_head.weight.dtype)).float()  # [G, V]
+                    if self.lm_bias is not None:
+                        logits = logits + self.lm_bias.float().unsqueeze(0)
 
                     mask_g = base_valid.unsqueeze(0).expand(len(g_ids), -1).clone()
                     at_or_after_pred = np.ones(len(g_ids), dtype=bool)
@@ -633,8 +888,23 @@ class CausalLMFoundationModel(nn.Module):
                             covered[gi] = True
                             continue
                         st["codes"].append(tok)
-                        st["t_min"].append(
-                            (st["t_min"][-1] if st["t_min"] else 0.0) + max(0.0, dt_step)
+                        dt_pos = max(0.0, dt_step)
+                        st["t_min"].append((st["t_min"][-1] if st["t_min"] else 0.0) + dt_pos)
+                        st["num_q"].append(0.0)
+                        st["has_num"].append(0.0)
+                        st["age_yrs"].append(
+                            min(
+                                120.0,
+                                (st["age_yrs"][-1] if st["age_yrs"] else st["pred_age"])
+                                + dt_pos / 525949.2,
+                            )
+                        )
+                        st["age_days"].append(
+                            (st["age_days"][-1] if st["age_days"] else st["pred_age"] * 365.25)
+                            + dt_pos / 1440.0
+                        )
+                        st["ts_pos"].append(
+                            (st["ts_pos"][-1] + (1 if dt_pos > 0.0 else 0)) if st["ts_pos"] else 0
                         )
                         st["is_pref"].append(False)
 

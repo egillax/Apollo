@@ -1875,6 +1875,10 @@ def test_r3_h4_zeroshot_competing_risk_cross_site_and_clmbr_t(tmp_path: Path) ->
         for p in clmbr_model.parameters():
             p.zero_()
         clmbr_model.input_emb.code_emb.weight.fill_(1.0)
+        if hasattr(clmbr_model.input_emb, "in_norm") and hasattr(
+            clmbr_model.input_emb.in_norm, "weight"
+        ):
+            clmbr_model.input_emb.in_norm.weight.fill_(1.0)
         clmbr_model.lm_head.weight[7].fill_(10.0)
         clmbr_model.backbone.final_norm.weight.fill_(1.0)
     item = {

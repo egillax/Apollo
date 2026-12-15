@@ -39,11 +39,15 @@ def _linear_ce_chunk(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
     tok_weights: torch.Tensor | None = None,
+    mask_special_ids: int = 0,
 ) -> torch.Tensor:
     w_in = h_chunk if torch.is_autocast_enabled(h_chunk.device.type) else h_chunk.to(weight.dtype)
     logits = F.linear(w_in, weight).float()
     if bias is not None:
         logits = logits + bias.float().unsqueeze(0)
+    if mask_special_ids > 0 and mask_special_ids < int(logits.shape[-1]):
+        neg_inf = logits.new_full((logits.shape[0], mask_special_ids), -float("inf"))
+        logits = torch.cat([neg_inf, logits[:, mask_special_ids:]], dim=-1)
     if tok_weights is not None:
         ce = F.cross_entropy(logits, tgt_chunk, reduction="none")
         return (ce * tok_weights.float()).sum()
@@ -58,13 +62,15 @@ def chunked_lm_cross_entropy_sum(
     chunk_size: int = 4096,
     bias: torch.Tensor | None = None,
     weights: torch.Tensor | None = None,
+    mask_special_ids: int = 0,
 ) -> torch.Tensor:
     """Memory-efficient FP32 next-token CE sum avoiding full ``[T, V]`` logits materialization.
 
-    Supports optional FP32 vocabulary bias (``lm_bias``) and per-token weights (e.g., ``dt==0``
-    downweighting). At hospital vocabularies (``V = 50K-100K``) and ``T = 32768``, chunking in
-    blocks of ``4096`` with activation checkpointing reduces peak logits VRAM by ~8x with
-    bitwise-equivalent gradients.
+    Supports optional FP32 vocabulary bias (``lm_bias``), per-token weights (e.g., ``dt==0``
+    downweighting), and masking reserved special-token logits ``[0:mask_special_ids]`` out of
+    the softmax so ``PAD/BOS/UNK`` receive zero probability mass and zero gradient. At hospital
+    vocabularies (``V = 50K-100K``) and ``T = 32768``, chunking in blocks of ``4096`` with
+    activation checkpointing reduces peak logits VRAM by ~8x with bitwise-equivalent gradients.
     """
     n_tok = int(h_sel.shape[0])
     if n_tok == 0:
@@ -74,7 +80,7 @@ def chunked_lm_cross_entropy_sum(
         return acc
     weight = lm_head.weight
     if n_tok <= chunk_size:
-        return _linear_ce_chunk(h_sel, targets, weight, bias, weights)
+        return _linear_ce_chunk(h_sel, targets, weight, bias, weights, mask_special_ids)
     use_ckpt = torch.is_grad_enabled() and (
         h_sel.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
     )
@@ -85,10 +91,19 @@ def chunked_lm_cross_entropy_sum(
         t_c = targets[start:end]
         w_c = None if weights is None else weights[start:end]
         if use_ckpt:
-            part = checkpoint(_linear_ce_chunk, h_c, t_c, weight, bias, w_c, use_reentrant=False)
+            part = checkpoint(
+                _linear_ce_chunk,
+                h_c,
+                t_c,
+                weight,
+                bias,
+                w_c,
+                mask_special_ids,
+                use_reentrant=False,
+            )
             assert isinstance(part, torch.Tensor)
         else:
-            part = _linear_ce_chunk(h_c, t_c, weight, bias, w_c)
+            part = _linear_ce_chunk(h_c, t_c, weight, bias, w_c, mask_special_ids)
         total = total + part
     return total
 

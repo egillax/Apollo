@@ -14,7 +14,7 @@ from apollo.modeling.views.continuous import ContinuousDownstreamDataset, Contin
 
 
 class ClmbrPretrainDataset(Dataset[dict[str, Any]]):
-    """Chronological discrete-code pretraining view for CLMBR-T (zero survival overhead)."""
+    """FEMR-faithful CLMBR-T pretraining view (same-day dedup + exact age_days + deciles)."""
 
     def __init__(
         self,
@@ -23,6 +23,7 @@ class ClmbrPretrainDataset(Dataset[dict[str, Any]]):
         max_seq_len: int = 2048,
         seed: int = 1,
         code_remap: NDArray[np.int32] | None = None,
+        dedup_same_day: bool = True,
     ) -> None:
         self._inner = ContinuousPretrainDataset(
             store,
@@ -31,6 +32,8 @@ class ClmbrPretrainDataset(Dataset[dict[str, Any]]):
             permute_same_ts=True,
             seed=seed,
             code_remap=code_remap,
+            dedup_same_day=dedup_same_day,
+            emit_age_days=True,
         )
         self.exact_lens = self._inner.exact_lens
 
@@ -46,7 +49,7 @@ class ClmbrPretrainDataset(Dataset[dict[str, Any]]):
 
 
 class ClmbrDownstreamDataset(ContinuousDownstreamDataset):
-    """Causal downstream cohort view for CLMBR-T."""
+    """Causal downstream cohort view for FEMR-faithful CLMBR-T."""
 
     def __init__(
         self,
@@ -55,5 +58,13 @@ class ClmbrDownstreamDataset(ContinuousDownstreamDataset):
         *,
         max_seq_len: int = 4096,
         code_remap: NDArray[np.int32] | None = None,
+        dedup_same_day: bool = True,
     ) -> None:
-        super().__init__(store, cohort, max_seq_len=max_seq_len, code_remap=code_remap)
+        super().__init__(
+            store,
+            cohort,
+            max_seq_len=max_seq_len,
+            code_remap=code_remap,
+            dedup_same_day=dedup_same_day,
+            emit_age_days=True,
+        )

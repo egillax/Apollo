@@ -29,11 +29,13 @@ from apollo.engine.ddp import (
 )
 from apollo.modeling.io import save_checkpoint
 from apollo.modeling.model import ApolloFoundationModel
+from apollo.modeling.objectives.causal_lm import CausalLMFoundationModel
 from apollo.modeling.objectives.motor import MotorFoundationModel
 from apollo.modeling.objectives.unified_gen_surv import ApolloQuerySurvHead
 from apollo.modeling.packing import PackedBatchSampler, collate_packed
 from apollo.modeling.registry import FoundationModel, build_model
 from apollo.modeling.views import (
+    ClmbrPretrainDataset,
     ContinuousPretrainDataset,
     MotorPretrainDataset,
     build_pretrain_dataset,
@@ -68,7 +70,7 @@ def _count_non_embedding_params(model: torch.nn.Module) -> int:
         if id(p) in seen:
             continue
         seen.add(id(p))
-        if "code_emb" in name or "tail_emb" in name or "num_decile" in name:
+        if "code_emb" in name or "tail_emb" in name or "num_decile" in name or "lm_head" in name:
             continue
         tot += int(p.numel())
     return tot
@@ -530,7 +532,9 @@ def run_pretrain(
         snap_targets = sorted({int(t) for t in pretrain_spec.snapshot_tokens if int(t) > 0})
         snap_saved: set[int] = set()
         use_persist_tr = (
-            isinstance(tr_ds, (ContinuousPretrainDataset, MotorPretrainDataset))
+            isinstance(
+                tr_ds, (ContinuousPretrainDataset, MotorPretrainDataset, ClmbrPretrainDataset)
+            )
             and pretrain_spec.num_workers > 0
         )
         tr_prefetch = 2 if (is_motor_recipe and eff_surv_code_targets >= 4096) else 4
@@ -548,7 +552,7 @@ def run_pretrain(
             else None
         )
         supports_return_metrics = isinstance(
-            base_model, (ApolloFoundationModel, MotorFoundationModel)
+            base_model, (ApolloFoundationModel, MotorFoundationModel, CausalLMFoundationModel)
         )
         t_win = time.perf_counter()
         win_tok = 0
