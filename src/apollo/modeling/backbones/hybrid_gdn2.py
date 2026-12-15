@@ -18,6 +18,7 @@ from apollo.modeling.backbones.causal_transformer import (
     age_rope_cos_sin,
     build_causal_doc_mask,
     rope_cos_sin,
+    time_rope_min_cos_sin,
 )
 from apollo.modeling.embeddings import AdaRMSNorm, RMSNorm
 
@@ -308,7 +309,9 @@ class HybridGDN2Backbone(nn.Module):
                     f"got [{int(cu_seqlens[0].item())}, {cu_end}]"
                 )
             self._verified_cu = True
-        if self.spec.use_age_rope and age_days is not None:
+        if self.spec.use_time_rope_min:
+            cos, sin = time_rope_min_cos_sin(time_min, self.head_dim)
+        elif self.spec.use_age_rope and age_days is not None:
             cos, sin = age_rope_cos_sin(age_days, self.head_dim)
         else:
             rope_theta = (

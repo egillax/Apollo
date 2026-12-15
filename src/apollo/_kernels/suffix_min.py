@@ -163,20 +163,27 @@ def compute_open_vocab_tail_targets(
     open_vocab_mask: NDArray[np.bool_],
     h_max_days: float,
     max_tail_pos: int = 8,
-) -> tuple[NDArray[np.int64], NDArray[np.float32]]:
-    """Extract earliest per-anchor open-vocabulary tail code positives ``([K, P], [K, P])``.
+    rng: np.random.Generator | None = None,
+    return_inv_prob: bool = False,
+) -> (
+    tuple[NDArray[np.int64], NDArray[np.float32]]
+    | tuple[NDArray[np.int64], NDArray[np.float32], NDArray[np.float32]]
+):
+    """Extract unbiased uniform-reservoir per-anchor open-vocab tail positives.
 
-    For each anchor ``a``, finds up to ``max_tail_pos`` distinct future tail codes (where
-    ``open_vocab_mask[code] == True``) occurring strictly after ``anc_t_sec[a]`` and within
-    ``min(t_cens_sec[a], anc_t_sec[a] + h_max_days)``. Padded slots carry ``code = 0`` and
-    ``dt = np.inf``.
+    For each anchor ``a``, finds ALL distinct future tail codes (``open_vocab_mask[code]``)
+    occurring strictly after ``anc_t_sec[a]`` and within ``min(t_cens_sec[a], anc_t_sec[a] +
+    h_max_days)``, keeping each code's earliest first-hit time. If ``N_dist > max_tail_pos``,
+    draws a uniform sample without replacement of size ``max_tail_pos`` with exact inverse
+    inclusion probability ``inv_p = N_dist / max_tail_pos`` (else ``1.0``).
     """
     k_anc = int(anc_t_sec.size)
     p_max = int(max_tail_pos)
     tail_codes = np.zeros((k_anc, p_max), dtype=np.int64)
     tail_dt = np.full((k_anc, p_max), np.inf, dtype=np.float32)
+    tail_inv_p = np.ones(k_anc, dtype=np.float32)
     if k_anc == 0 or p_max <= 0 or fut_codes.size == 0:
-        return tail_codes, tail_dt
+        return (tail_codes, tail_dt, tail_inv_p) if return_inv_prob else (tail_codes, tail_dt)
 
     t_cens_arr = (
         np.asarray(t_cens_sec, dtype=np.int64)
@@ -193,11 +200,11 @@ def compute_open_vocab_tail_targets(
         & (fut_times_sec <= max_t_cens)
     )
     if not np.any(mt):
-        return tail_codes, tail_dt
+        return (tail_codes, tail_dt, tail_inv_p) if return_inv_prob else (tail_codes, tail_dt)
 
     tc_f = fut_codes[mt]
     tt_f = fut_times_sec[mt]
-    # Keep sorted by timestamp so first occurrence of each code after anc_t_sec[a] is earliest
+    # Keep sorted by timestamp so first index returned by np.unique is the earliest hit.
     if tt_f.size > 1 and np.any(tt_f[1:] < tt_f[:-1]):
         order = np.argsort(tt_f, kind="mergesort")
         tc_f = tc_f[order]
@@ -214,18 +221,24 @@ def compute_open_vocab_tail_targets(
         hi = int(np.searchsorted(tt_f, t_lim, side="right"))
         if hi <= lo:
             continue
-        seen_c: set[int] = set()
-        n_found = 0
+        sub_c = tc_f[lo:hi]
+        u_codes, first_idx = np.unique(sub_c, return_index=True)
+        n_dist = int(u_codes.size)
+        if n_dist == 0:
+            continue
+        if n_dist > p_max:
+            local_rng = (
+                rng
+                if rng is not None
+                else np.random.default_rng((ta ^ (n_dist * 2_654_435_761)) & 0x7FFFFFFF)
+            )
+            pick = local_rng.choice(n_dist, size=p_max, replace=False)
+            u_codes = u_codes[pick]
+            first_idx = first_idx[pick]
+            tail_inv_p[a_i] = np.float32(float(n_dist) / float(p_max))
+        k_take = int(u_codes.size)
         c_cap = float(c_days_f32[a_i])
-        for j in range(lo, hi):
-            cid = int(tc_f[j])
-            if cid in seen_c:
-                continue
-            seen_c.add(cid)
-            dt_d = min(max((float(tt_f[j] - ta)) / SEC_PER_DAY, 1e-4), c_cap)
-            tail_codes[a_i, n_found] = cid
-            tail_dt[a_i, n_found] = np.float32(dt_d)
-            n_found += 1
-            if n_found >= p_max:
-                break
-    return tail_codes, tail_dt
+        dts = np.clip((tt_f[lo + first_idx] - ta).astype(np.float64) / SEC_PER_DAY, 1e-4, c_cap)
+        tail_codes[a_i, :k_take] = u_codes
+        tail_dt[a_i, :k_take] = dts.astype(np.float32)
+    return (tail_codes, tail_dt, tail_inv_p) if return_inv_prob else (tail_codes, tail_dt)

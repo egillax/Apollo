@@ -446,15 +446,21 @@ class StructuredNullKeyEP(nn.Module):
         # Fast Triton path on CUDA (unique_doc=True => zero-atomic backward, zero syncs)
         if can_use_triton_pooler(h, self.d_v) and batch.real_tot > 0:
             rt = int(batch.real_tot)
-            with torch.amp.autocast(device_type=dev.type, enabled=False):
-                h_v = self.norm_h(h_2d[:rt].float())
-                k = self.k_h_proj(h_v).float()
-                v_ctx = self.v_h_proj(h_v).float()
+            # Run dense KV GEMMs in bf16 tensor cores on CUDA, then promote to FP32 for exact
+            # temporal log-decay, softmax, and Triton null-key reduction.
+            with torch.amp.autocast(
+                device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")
+            ):
+                h_v = self.norm_h(h_2d[:rt])
+                k_proj = self.k_h_proj(h_v)
+                v_proj = self.v_h_proj(h_v)
                 if x0 is not None:
-                    x0_v = self.norm_x0(x0[0, :rt].float())
-                    k = k + self.k_x0_proj(x0_v).float()
-                    v_ctx = v_ctx + self.v_x0_proj(x0_v).float()
-                v_ctx = v_ctx.view(rt, k_q, self.d_v)
+                    x0_v = self.norm_x0(x0[0, :rt])
+                    k_proj = k_proj + self.k_x0_proj(x0_v)
+                    v_proj = v_proj + self.v_x0_proj(x0_v)
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                k = k_proj.float()
+                v_ctx = v_proj.float().view(rt, k_q, self.d_v)
                 content_scores = (k @ self.queries.float().t()) * (self.d_q**-0.5)
                 t_all = batch.time_min[0, :rt].float()
                 valid_rt = (batch.doc_id[:rt] < b_sz) & (batch.code[0, :rt] != PAD_ID)
@@ -569,8 +575,10 @@ class StructuredNullKeyEP(nn.Module):
         b_sz = int(batch.last_idx.numel())
         dev = h.device
         k_q = self.n_queries
-        zero_anchor = h.float().sum() * 0.0 + (x0.float().sum() * 0.0 if x0 is not None else 0.0)
         if s_n == 0:
+            zero_anchor = h.float().sum() * 0.0 + (
+                x0.float().sum() * 0.0 if x0 is not None else 0.0
+            )
             return (
                 torch.zeros((0, self.ctx_dim), device=dev, dtype=torch.float32) + zero_anchor,
                 torch.ones((0, k_q), device=dev, dtype=torch.float32) + zero_anchor,
@@ -580,15 +588,21 @@ class StructuredNullKeyEP(nn.Module):
         # Fast Fused Triton Causal Null-Key Pooling path on CUDA
         if can_use_triton_pooler(h, self.d_v) and batch.real_tot > 0:
             rt = int(batch.real_tot)
-            with torch.amp.autocast(device_type=dev.type, enabled=False):
-                h_n = self.norm_h(h[0, :rt].float())
-                k_t = self.k_h_proj(h_n).float()
-                v_ctx = self.v_h_proj(h_n).float()
+            # Run dense KV GEMMs in bf16 tensor cores on CUDA, then promote to FP32 for exact
+            # temporal log-decay, softmax, and Triton null-key reduction.
+            with torch.amp.autocast(
+                device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")
+            ):
+                h_n = self.norm_h(h[0, :rt])
+                k_proj = self.k_h_proj(h_n)
+                v_proj = self.v_h_proj(h_n)
                 if x0 is not None:
-                    x0_n = self.norm_x0(x0[0, :rt].float())
-                    k_t = k_t + self.k_x0_proj(x0_n).float()
-                    v_ctx = v_ctx + self.v_x0_proj(x0_n).float()
-                v_ctx = v_ctx.view(rt, k_q, self.d_v)
+                    x0_n = self.norm_x0(x0[0, :rt])
+                    k_proj = k_proj + self.k_x0_proj(x0_n)
+                    v_proj = v_proj + self.v_x0_proj(x0_n)
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                k_t = k_proj.float()
+                v_ctx = v_proj.float().view(rt, k_q, self.d_v)
                 content_scores = (k_t @ self.queries.float().t()) * (self.d_q**-0.5)
                 t_all = batch.time_min[0, :rt].float()
                 valid_rt = (batch.doc_id[:rt] < b_sz) & (batch.code[0, :rt] != PAD_ID)
@@ -620,6 +634,9 @@ class StructuredNullKeyEP(nn.Module):
         valid = (batch.doc_id < b_sz) & (batch.code[0] != PAD_ID)
         v_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
         if int(v_idx.numel()) == 0:
+            zero_anchor = h.float().sum() * 0.0 + (
+                x0.float().sum() * 0.0 if x0 is not None else 0.0
+            )
             return (
                 torch.zeros((s_n, self.ctx_dim), device=dev, dtype=torch.float32) + zero_anchor,
                 torch.ones((s_n, k_q), device=dev, dtype=torch.float32) + zero_anchor,
@@ -736,13 +753,19 @@ class PromptProbeHead(nn.Module):
         n_surv_bins_pretrain: int,
         out_dim: int = 1,
         prior_logit: float = 0.0,
+        n_prompts: int = 1,
     ) -> None:
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.n_surv_bins_pretrain = int(n_surv_bins_pretrain)
         self.out_dim = int(out_dim)
-        self.prompt_emb = nn.Parameter(torch.randn(1, self.hidden_size, dtype=torch.float32) * 0.02)
-        self.bin_mix = nn.Linear(self.n_surv_bins_pretrain, self.out_dim, bias=True)
+        self.n_prompts = max(1, int(n_prompts))
+        self.prompt_emb = nn.Parameter(
+            torch.randn(self.n_prompts, self.hidden_size, dtype=torch.float32) * 0.02
+        )
+        self.bin_mix = nn.Linear(
+            self.n_prompts * self.n_surv_bins_pretrain, self.out_dim, bias=True
+        )
         nn.init.normal_(self.bin_mix.weight, mean=0.0, std=0.05)
         with torch.no_grad():
             self.bin_mix.bias.fill_(float(prior_logit))
@@ -887,6 +910,9 @@ class DownstreamClassifier(nn.Module):
         init_log_haz: NDArray[np.float64] | None = None,
         readout: str = "ep",
         warmstart_ep: bool = True,
+        structured_head_hidden_dim: int = 64,
+        structured_hlast_skip: bool = False,
+        prompt_n_queries: int = 1,
     ) -> None:
         super().__init__()
         self.model = model
@@ -911,6 +937,7 @@ class DownstreamClassifier(nn.Module):
         self.s4_hlast_proj: nn.Linear | None = None
         self.s4_q_norm: RMSNorm | None = None
         self.s4_head: ResidualSwiGLUHead | None = None
+        self.s4_hlast_skip: nn.Linear | None = None
         self.v3_pool: NumericAwareEP | None = None
         self.v3_ctx_norm: RMSNorm | None = None
         self.v3_hlast_norm: RMSNorm | None = None
@@ -952,6 +979,7 @@ class DownstreamClassifier(nn.Module):
                 n_surv_bins_pretrain=surv_head.n_bins,
                 out_dim=out_dim,
                 prior_logit=prior_logit,
+                n_prompts=prompt_n_queries,
             )
             bias_target = self.prompt_head.bin_mix.bias
         elif self.readout == "structured_ep":
@@ -966,9 +994,12 @@ class DownstreamClassifier(nn.Module):
             self.s4_head = ResidualSwiGLUHead(
                 in_dim=in_dim,
                 out_dim=out_dim,
-                hidden_dim=64,
+                hidden_dim=int(structured_head_hidden_dim),
                 dropout=attn_dropout,
             )
+            if structured_hlast_skip:
+                self.s4_hlast_skip = nn.Linear(h_dim, out_dim, bias=False)
+                nn.init.zeros_(self.s4_hlast_skip.weight)
             if (
                 warmstart_ep
                 and isinstance(surv_head, ApolloQuerySurvHead)
@@ -1074,7 +1105,7 @@ class DownstreamClassifier(nn.Module):
                 and self.s4_q_norm is not None
                 and self.s4_head is not None
             )
-            return [
+            mods_s4: list[nn.Module] = [
                 self.s4_pool,
                 self.query_time_plr,
                 self.s4_ctx_norm,
@@ -1083,6 +1114,9 @@ class DownstreamClassifier(nn.Module):
                 self.s4_q_norm,
                 self.s4_head,
             ]
+            if self.s4_hlast_skip is not None:
+                mods_s4.append(self.s4_hlast_skip)
+            return mods_s4
         if self.readout == "numeric_ep_v3":
             assert (
                 self.v3_pool is not None
@@ -1167,10 +1201,12 @@ class DownstreamClassifier(nn.Module):
                     anc_age_yrs=batch.pred_age_yrs,
                 )
                 u_proj = surv_head._project_u(z_base)
-            zeros_base = torch.zeros((1, surv_head.n_bins), device=dev, dtype=torch.float32)
+            zeros_base = torch.zeros(
+                (self.prompt_head.n_prompts, surv_head.n_bins), device=dev, dtype=torch.float32
+            )
             eta_q = surv_head.score_queries_from_u(
                 u_proj, o_ctx_n, self.prompt_head.prompt_emb, zeros_base
-            )[:, 0, :]
+            ).reshape(b_sz, -1)
             out = self.prompt_head.bin_mix(eta_q.float()).float()
         elif self.readout == "structured_ep":
             assert (
@@ -1183,10 +1219,13 @@ class DownstreamClassifier(nn.Module):
             )
             o_ctx, sink_mass, log_norm = self.s4_pool(h, batch, x0=x0)
             o_ctx_n = self.s4_ctx_norm(o_ctx)
-            h_last_p = self.s4_hlast_proj(self.s4_hlast_norm(h[0, batch.last_idx].float()))
+            h_last_n = self.s4_hlast_norm(h[0, batch.last_idx].float())
+            h_last_p = self.s4_hlast_proj(h_last_n)
             c_q_n = self.s4_q_norm(c_query)
             z = torch.cat([o_ctx_n, h_last_p, c_q_n, sink_mass, log_norm], dim=-1)
             out = self.s4_head(z).float()
+            if self.s4_hlast_skip is not None:
+                out = out + self.s4_hlast_skip(h_last_n).float()
         elif self.readout == "numeric_ep_v3":
             assert (
                 self.v3_pool is not None

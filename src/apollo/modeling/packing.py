@@ -48,6 +48,7 @@ class PackedBatch:
     surv_tail_pos_s: torch.Tensor | None = None  # [N_pos] long (pre-packed nonzero tail indices)
     surv_tail_pos_c: torch.Tensor | None = None  # [N_pos] long
     surv_tail_pos_dt: torch.Tensor | None = None  # [N_pos] float32
+    surv_tail_pos_inv_p: torch.Tensor | None = None  # [N_pos] float32 (reservoir 1/pi_s weights)
     real_tot: int = 0
     # Optional Delphi-2M exact age-in-days tensors
     age_days: torch.Tensor | None = None  # [1, T] float32
@@ -119,6 +120,7 @@ class PackedBatch:
             surv_tail_pos_s=pm(self.surv_tail_pos_s),
             surv_tail_pos_c=pm(self.surv_tail_pos_c),
             surv_tail_pos_dt=pm(self.surv_tail_pos_dt),
+            surv_tail_pos_inv_p=pm(self.surv_tail_pos_inv_p),
             real_tot=self.real_tot,
             age_days=pm(self.age_days),
             eq_anc_idx=pm(self.eq_anc_idx),
@@ -167,6 +169,7 @@ class PackedBatch:
             surv_tail_pos_s=mv(self.surv_tail_pos_s),
             surv_tail_pos_c=mv(self.surv_tail_pos_c),
             surv_tail_pos_dt=mv(self.surv_tail_pos_dt),
+            surv_tail_pos_inv_p=mv(self.surv_tail_pos_inv_p),
             real_tot=self.real_tot,
             age_days=mv(self.age_days),
             eq_anc_idx=mv(self.eq_anc_idx),
@@ -242,6 +245,7 @@ def collate_packed(
     anc_age_parts: list[np.ndarray] = []
     anc_tc_parts: list[np.ndarray] = []
     anc_tdt_parts: list[np.ndarray] = []
+    anc_tinvp_parts: list[np.ndarray] = []
     has_age_days = any("age_days" in it for it in items)
     age_days_arr = np.zeros(tot_len, dtype=np.float32) if has_age_days else None
     eq_anc_parts: list[np.ndarray] = []
@@ -308,6 +312,8 @@ def collate_packed(
             if "surv_tail_codes" in it:
                 anc_tc_parts.append(it["surv_tail_codes"])
                 anc_tdt_parts.append(it["surv_tail_dt"])
+                if "surv_tail_inv_p" in it:
+                    anc_tinvp_parts.append(it["surv_tail_inv_p"])
         if "eq_anc_pos" in it and it["eq_anc_pos"].size > 0:
             n_q = int(it["eq_anc_pos"].size)
             eq_anc_parts.append(it["eq_anc_pos"] + off)
@@ -338,6 +344,7 @@ def collate_packed(
     surv_pos_s_t: torch.Tensor | None = None
     surv_pos_c_t: torch.Tensor | None = None
     surv_pos_dt_t: torch.Tensor | None = None
+    surv_pos_inv_p_t: torch.Tensor | None = None
     if anc_idx_parts:
         a_idx = np.concatenate(anc_idx_parts)
         a_doc = np.concatenate(anc_doc_parts)
@@ -353,6 +360,11 @@ def collate_packed(
         a_tdt = (
             np.concatenate(anc_tdt_parts, axis=0)
             if len(anc_tdt_parts) == len(anc_idx_parts)
+            else None
+        )
+        a_tinvp = (
+            np.concatenate(anc_tinvp_parts, axis=0)
+            if len(anc_tinvp_parts) == len(anc_idx_parts)
             else None
         )
         if surv_max_anchors_pack > 0 and a_idx.size > surv_max_anchors_pack:
@@ -371,6 +383,8 @@ def collate_packed(
                 a_age = a_age[pick]
             if a_tc is not None and a_tdt is not None:
                 a_tc, a_tdt = a_tc[pick], a_tdt[pick]
+            if a_tinvp is not None:
+                a_tinvp = a_tinvp[pick]
         surv_anc_t = torch.from_numpy(a_idx)
         surv_doc_t = torch.from_numpy(a_doc)
         surv_c_t = torch.from_numpy(a_c)
@@ -386,6 +400,8 @@ def collate_packed(
             surv_pos_s_t = torch.from_numpy(nz_s.astype(np.int64))
             surv_pos_c_t = torch.from_numpy(a_tc[nz_s, nz_p].astype(np.int64))
             surv_pos_dt_t = torch.from_numpy(a_tdt[nz_s, nz_p].astype(np.float32))
+            if a_tinvp is not None:
+                surv_pos_inv_p_t = torch.from_numpy(a_tinvp[nz_s].astype(np.float32))
 
     eq_anc_t: torch.Tensor | None = None
     eq_doc_t: torch.Tensor | None = None
@@ -447,6 +463,7 @@ def collate_packed(
         surv_tail_pos_s=surv_pos_s_t,
         surv_tail_pos_c=surv_pos_c_t,
         surv_tail_pos_dt=surv_pos_dt_t,
+        surv_tail_pos_inv_p=surv_pos_inv_p_t,
         real_tot=int(tot_real),
         age_days=None if age_days_arr is None else torch.from_numpy(age_days_arr).unsqueeze(0),
         eq_anc_idx=eq_anc_t,

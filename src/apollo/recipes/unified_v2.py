@@ -132,8 +132,21 @@ class UnifiedV4:
     gdn_expand_v: float = 2.0
     use_ct_gdn2: bool = True
     use_deep_x0_bridge: bool = True
+    use_lm_bridge: bool | None = None
     use_prefix_exempt_alibi: bool = True
     use_obj_num_v3: bool = True
+    val_head_target: Literal["asinh_z", "quantile"] = "asinh_z"
+    num_hl_bins: int = 48
+    val_loss_weight: float = 0.5
+    val_dt0_weight: float = 1.0
+    dt_loss_weight: float = 1.0
+    num_kv_heads: int | None = None
+    full_attn_every: int = 4
+    swa_window: int = 0
+    use_ada_rmsnorm: bool = True
+    use_resformer: bool = True
+    use_age_rope: bool = False
+    use_time_rope_min: bool = False
     use_query_surv: bool = True
     surv_val_quintiles: bool = True
     surv_sample_gap: bool = True
@@ -148,6 +161,9 @@ class UnifiedV4:
 
     def build_model_spec(self, vocab_size: int) -> ModelSpec:
         """Instantiate the concrete ModelSpec for ``vocab_size``."""
+        extra_kw: dict[str, object] = {}
+        if self.num_kv_heads is not None:
+            extra_kw["num_kv_heads"] = int(self.num_kv_heads)
         return ModelSpec.from_size(
             self.size,
             vocab_size=vocab_size,
@@ -162,9 +178,21 @@ class UnifiedV4:
             gdn_expand_v=self.gdn_expand_v,
             use_ct_gdn2=self.use_ct_gdn2,
             use_deep_x0_bridge=self.use_deep_x0_bridge,
+            use_lm_bridge=self.use_lm_bridge,
             use_prefix_exempt_alibi=self.use_prefix_exempt_alibi,
             rope_theta=500_000.0 if self.use_prefix_exempt_alibi else 10_000.0,
             use_obj_num_v3=self.use_obj_num_v3,
+            val_head_target=self.val_head_target,
+            num_hl_bins=self.num_hl_bins,
+            val_loss_weight=self.val_loss_weight,
+            val_dt0_weight=self.val_dt0_weight,
+            dt_loss_weight=self.dt_loss_weight,
+            full_attn_every=self.full_attn_every,
+            swa_window=self.swa_window,
+            use_ada_rmsnorm=self.use_ada_rmsnorm,
+            use_resformer=self.use_resformer,
+            use_age_rope=self.use_age_rope,
+            use_time_rope_min=self.use_time_rope_min,
             use_query_surv=self.use_query_surv,
             surv_val_quintiles=self.surv_val_quintiles,
             surv_sample_gap=self.surv_sample_gap,
@@ -176,4 +204,5 @@ class UnifiedV4:
             query_surv_open_vocab_neg=self.query_surv_open_vocab_neg,
             query_surv_gated_interaction=self.query_surv_gated_interaction,
             compile_flex=self.compile_flex,
+            **extra_kw,
         )

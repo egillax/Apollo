@@ -139,7 +139,15 @@ def _evaluate_val(
     max_batches: int,
 ) -> dict[str, float]:
     model.eval()
-    sums = {"loss_total": 0.0, "loss_code": 0.0, "loss_val": 0.0, "loss_dt": 0.0, "loss_surv": 0.0}
+    sums = {
+        "loss_total": 0.0,
+        "loss_code": 0.0,
+        "loss_val": 0.0,
+        "loss_dt": 0.0,
+        "loss_surv": 0.0,
+        "loss_surv_core": 0.0,
+        "loss_surv_tail": 0.0,
+    }
     n_tok = 0.0
     n_anc = 0.0
     is_motor_val = model.spec.recipe_name == "motor"
@@ -167,7 +175,7 @@ def _evaluate_val(
             if nt <= 0.0:
                 continue
             for k in sums:
-                sums[k] += float(m[k]) * nt
+                sums[k] += float(m.get(k, 0.0)) * nt
             n_tok += nt
 
     tot_tok = all_reduce_scalar(n_tok, ctx, average=False)
@@ -314,12 +322,17 @@ def run_pretrain(
                 )
             if dctx.is_main:
                 motor_max_anc = max(256, pretrain_spec.max_seq_len // 4)
+                eff_max_anc_doc = (
+                    int(pretrain_spec.surv_max_anchors_per_doc)
+                    if pretrain_spec.surv_max_anchors_per_doc is not None
+                    else (motor_max_anc if is_motor else 32)
+                )
                 surv_spec = build_survival_target_spec(
                     tr_store,
                     n_code_targets=eff_surv_code_targets,
                     n_lab_targets=n_lab,
                     edges_days=model_spec.surv_edges_days,
-                    max_anchors_per_doc=motor_max_anc if is_motor else 32,
+                    max_anchors_per_doc=eff_max_anc_doc,
                     include_numeric_in_codes=False,
                     rollup_ontology=rollup_ont,
                     low_q_thresh=0.20 if use_v3_surv else 0.10,
@@ -621,34 +634,39 @@ def run_pretrain(
                         )
                     else:
                         loss, m = model(bg, surv_weight=pretrain_spec.surv_weight)
-                any_bad = all_reduce_scalar(
-                    0.0 if bool(torch.isfinite(loss).item()) else 1.0, dctx, average=False
-                )
-                if any_bad > 0.0:
-                    # Free dead forward activations before flushing DDP reducer with finite zeros
-                    del loss
-                    if dctx.distributed:
-                        zero_sync = (
-                            sum(
-                                (p.sum() for p in base_model.parameters() if p.requires_grad),
-                                torch.zeros((), device=dctx.device),
+                # Avoid a mid-pipeline host-device CUDA sync between forward and backward on
+                # steady-state single-GPU steps; clip_grad_norm_ below catches any non-finite
+                # forward/backward cleanly before opt.step(). Keep explicit pre-backward check
+                # under DDP (to avoid hanging reducers) and during initial warmup steps.
+                if dctx.distributed or step <= 5:
+                    any_bad = all_reduce_scalar(
+                        0.0 if bool(torch.isfinite(loss).item()) else 1.0, dctx, average=False
+                    )
+                    if any_bad > 0.0:
+                        # Free dead forward activations before flushing DDP reducer with finite zeros
+                        del loss
+                        if dctx.distributed:
+                            zero_sync = (
+                                sum(
+                                    (p.sum() for p in base_model.parameters() if p.requires_grad),
+                                    torch.zeros((), device=dctx.device),
+                                )
+                                * 0.0
                             )
-                            * 0.0
-                        )
-                        zero_sync.backward()
-                        opt.zero_grad(set_to_none=True)
-                    nan_streak += 1
-                    if dctx.is_main:
-                        print(
-                            f"[pretrain WARN] non-finite loss at step={step} "
-                            f"(streak={nan_streak}/3)",
-                            flush=True,
-                        )
-                    if nan_streak >= 3:
-                        raise TrainingError(
-                            f"Pretraining diverged to non-finite loss at step={step}"
-                        )
-                    continue
+                            zero_sync.backward()
+                            opt.zero_grad(set_to_none=True)
+                        nan_streak += 1
+                        if dctx.is_main:
+                            print(
+                                f"[pretrain WARN] non-finite loss at step={step} "
+                                f"(streak={nan_streak}/3)",
+                                flush=True,
+                            )
+                        if nan_streak >= 3:
+                            raise TrainingError(
+                                f"Pretraining diverged to non-finite loss at step={step}"
+                            )
+                        continue
 
                 loss.backward()
                 # Single-sync non-finite guard via fused clip_grad_norm_ (avoids per-param sync)
@@ -718,13 +736,18 @@ def run_pretrain(
                         }
                         with log_fp.open("a") as fh:
                             fh.write(json.dumps(_json_safe(rec), allow_nan=False) + "\n")
+                        surv_detail = (
+                            f" (core={rec['loss_surv_core']:.4f} tail={rec['loss_surv_tail']:.4f})"
+                            if "loss_surv_core" in rec and "loss_surv_tail" in rec
+                            else ""
+                        )
                         print(
                             f"[pretrain] step={step}/{est_steps} tok={tokens_seen / 1e6:.1f}M "
                             f"({tps / 1e3:.1f}k tok/s | {ms_step:.0f}ms/st | "
                             f"data_wait={data_ms:.0f}ms | eta={eta_str}) "
                             f"loss={rec['loss_total']:.4f} "
                             f"code={rec['loss_code']:.4f} val={rec['loss_val']:.4f} "
-                            f"dt={rec['loss_dt']:.4f} surv={rec['loss_surv']:.4f}",
+                            f"dt={rec['loss_dt']:.4f} surv={rec['loss_surv']:.4f}{surv_detail}",
                             flush=True,
                         )
                     t_win = time.perf_counter()
@@ -794,11 +817,24 @@ def run_pretrain(
                             if math.isfinite(vm["val_ppl_code"])
                             else "n/a"
                         )
+                        val_surv_detail = (
+                            f" (core={vm['val_loss_surv_core']:.4f}"
+                            f" tail={vm['val_loss_surv_tail']:.4f})"
+                            if (
+                                "val_loss_surv_core" in vm
+                                and "val_loss_surv_tail" in vm
+                                and (
+                                    vm["val_loss_surv_core"] > 0.0
+                                    or vm["val_loss_surv_tail"] > 0.0
+                                )
+                            )
+                            else ""
+                        )
                         print(
                             f"[val] step={step} tok={tokens_seen / 1e6:.1f}M "
                             f"val_loss={vm['val_loss_total']:.4f} "
                             f"ppl={ppl_s} "
-                            f"val_surv={vm['val_loss_surv']:.4f}",
+                            f"val_surv={vm['val_loss_surv']:.4f}{val_surv_detail}",
                             flush=True,
                         )
                         if (

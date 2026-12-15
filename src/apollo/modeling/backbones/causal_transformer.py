@@ -62,6 +62,30 @@ def age_rope_cos_sin(age_days: torch.Tensor, head_dim: int) -> tuple[torch.Tenso
     return emb.cos().unsqueeze(1), emb.sin().unsqueeze(1)
 
 
+def time_rope_min_cos_sin(
+    time_min: torch.Tensor, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute minute-to-century continuous Time-RoPE ``(cos, sin)`` over ``time_min`` ``[1, T]``.
+
+    Periods are log-spaced from 15 minutes (ICU q15m vitals) to 100 years (longitudinal GP),
+    so rotary inner products encode exact elapsed physical time ``t_j - t_i`` across 7 orders of
+    magnitude and assign identical phase to simultaneous ``dt = 0`` events.
+    """
+    min_period = 15.0
+    max_period = 100.0 * 365.25 * 1440.0
+    periods = torch.logspace(
+        math.log10(min_period),
+        math.log10(max_period),
+        steps=head_dim // 2,
+        device=time_min.device,
+        dtype=torch.float32,
+    )
+    inv_freq = (2.0 * math.pi) / periods
+    angles = time_min.float().unsqueeze(-1) * inv_freq
+    emb = torch.cat([angles, angles], dim=-1)
+    return emb.cos().unsqueeze(1), emb.sin().unsqueeze(1)
+
+
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Apply rotary position embeddings to query or key tensor ``[B, H, T, D]``."""
     d2 = x.shape[-1] // 2
@@ -144,6 +168,7 @@ class FlexGQAAttention(nn.Module):
         is_prefix_1d: torch.Tensor | None = None,
         tie_key_age: torch.Tensor | None = None,
         tie_tgt_age: torch.Tensor | None = None,
+        swa_window: int = 0,
     ) -> torch.Tensor:
         """Run packed causal attention with document isolation and Time-ALiBi decay."""
         b_sz, t_len, _ = x.shape
@@ -185,6 +210,12 @@ class FlexGQAAttention(nn.Module):
             allowed = same_doc & torch.tril(
                 torch.ones((t_len, t_len), dtype=torch.bool, device=q.device)
             )
+            if swa_window > 0:
+                idx = torch.arange(t_len, device=q.device)
+                in_win = (idx.unsqueeze(1) - idx.unsqueeze(0)) < int(swa_window)
+                if is_prefix_1d is not None:
+                    in_win = in_win | is_prefix_1d.unsqueeze(0)
+                allowed = allowed & in_win
             if tie_key_age is not None and tie_tgt_age is not None:
                 # Exact Delphi/model.py mask_ties=True: mask co-occurring tokens sharing target age,
                 # falling back to self-attention (diagonal) if a row has no strictly earlier key.
@@ -269,6 +300,7 @@ class TransformerBlock(nn.Module):
         is_prefix_1d: torch.Tensor | None = None,
         tie_key_age: torch.Tensor | None = None,
         tie_tgt_age: torch.Tensor | None = None,
+        swa_window: int = 0,
     ) -> torch.Tensor:
         """Apply attention + SwiGLU residual block."""
         del cu_seqlens, c_t, dt_min
@@ -284,6 +316,7 @@ class TransformerBlock(nn.Module):
             is_prefix_1d=is_prefix_1d,
             tie_key_age=tie_key_age,
             tie_tgt_age=tie_tgt_age,
+            swa_window=swa_window,
         )
         x = x + self.mlp(self.norm2(x))
         return x
@@ -297,8 +330,10 @@ def build_causal_doc_mask(
     tie_key_age: torch.Tensor | None = None,
     tie_tgt_age: torch.Tensor | None = None,
     tie_has_earlier: torch.Tensor | None = None,
+    swa_window: int = 0,
+    is_prefix_1d: torch.Tensor | None = None,
 ) -> Any:  # noqa: ANN401
-    """Build document-isolated causal (and optional Delphi tie-masked) FlexAttention block mask."""
+    """Build document-isolated causal (optional tie-masked or prefix-exempt SWA) block mask."""
     if tie_key_age is not None and tie_tgt_age is not None and tie_has_earlier is not None:
 
         def mask_mod_ties(
@@ -313,6 +348,47 @@ def build_causal_doc_mask(
 
         return create_block_mask(
             mask_mod_ties,
+            B=1,
+            H=None,
+            Q_LEN=t_len,
+            KV_LEN=t_len,
+            device=doc_id.device,
+            _compile=compile_mask,
+        )
+
+    if swa_window > 0:
+        win = int(swa_window)
+        if is_prefix_1d is not None:
+
+            def mask_mod_swa_pref(
+                b: torch.Tensor,
+                h: torch.Tensor,
+                q_idx: torch.Tensor,
+                kv_idx: torch.Tensor,
+            ) -> torch.Tensor:
+                base = (doc_id[q_idx] == doc_id[kv_idx]) & (q_idx >= kv_idx)
+                return base & (((q_idx - kv_idx) < win) | is_prefix_1d[kv_idx])
+
+            return create_block_mask(
+                mask_mod_swa_pref,
+                B=1,
+                H=None,
+                Q_LEN=t_len,
+                KV_LEN=t_len,
+                device=doc_id.device,
+                _compile=compile_mask,
+            )
+
+        def mask_mod_swa(
+            b: torch.Tensor,
+            h: torch.Tensor,
+            q_idx: torch.Tensor,
+            kv_idx: torch.Tensor,
+        ) -> torch.Tensor:
+            return (doc_id[q_idx] == doc_id[kv_idx]) & (q_idx >= kv_idx) & ((q_idx - kv_idx) < win)
+
+        return create_block_mask(
+            mask_mod_swa,
             B=1,
             H=None,
             Q_LEN=t_len,
@@ -402,7 +478,9 @@ class CausalTransformerBackbone(nn.Module):
     ) -> torch.Tensor:
         """Run packed causal Transformer forward pass."""
         b_sz, t_len, _ = x0.shape
-        if self.spec.use_age_rope and age_days is not None:
+        if self.spec.use_time_rope_min:
+            cos, sin = time_rope_min_cos_sin(time_min, self.head_dim)
+        elif self.spec.use_age_rope and age_days is not None:
             cos, sin = age_rope_cos_sin(age_days, self.head_dim)
         else:
             rope_theta = (
@@ -424,6 +502,18 @@ class CausalTransformerBackbone(nn.Module):
             if compile_mask
             else None
         )
+        swa_win = int(self.spec.swa_window)
+        bm_swa = (
+            build_causal_doc_mask(
+                doc_ids,
+                t_len,
+                compile_mask=True,
+                swa_window=swa_win,
+                is_prefix_1d=is_prefix_1d,
+            )
+            if (compile_mask and swa_win > 0 and tie_key_age is None)
+            else None
+        )
         flex_fn = self._get_flex_fn(x0.device)
         time_1d = time_min[0].float()
 
@@ -436,6 +526,7 @@ class CausalTransformerBackbone(nn.Module):
             )
         x0_norm = self.x0_mix_norm(x0) if self.x0_mix_norm is not None else None
 
+        n_layers = len(self.layers)
         x = x0
         for idx, layer in enumerate(self.layers):
             if (
@@ -447,11 +538,16 @@ class CausalTransformerBackbone(nn.Module):
                     x.float() * self.x0_res_scale[idx].float()
                     + x0_norm.float() * self.x0_in_scale[idx].float()
                 ).to(x.dtype)
+            is_global = (
+                swa_win <= 0
+                or ((idx + 1) % self.spec.full_attn_every == 0)
+                or (idx == n_layers - 1)
+            )
             x = layer(
                 x,
                 cos=cos,
                 sin=sin,
-                block_mask=bm,
+                block_mask=bm if is_global else bm_swa,
                 time_1d=time_1d,
                 flex_fn=flex_fn,
                 cu_seqlens=cu_seqlens,
@@ -462,5 +558,6 @@ class CausalTransformerBackbone(nn.Module):
                 is_prefix_1d=is_prefix_1d,
                 tie_key_age=tie_key_age,
                 tie_tgt_age=tie_tgt_age,
+                swa_window=0 if is_global else swa_win,
             )
         return self.final_norm(x)

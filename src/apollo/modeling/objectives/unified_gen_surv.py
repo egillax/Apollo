@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -34,12 +34,14 @@ class HLGaussNumericHead(nn.Module):
         v_max: float = 4.5,
         sigma_ratio: float = 0.75,
         huber_weight: float = 0.0,
+        target_space: Literal["asinh_z", "quantile"] = "asinh_z",
     ) -> None:
         super().__init__()
         self.n_bins = int(n_bins)
         self.v_min = float(v_min)
         self.v_max = float(v_max)
         self.huber_weight = float(huber_weight)
+        self.target_space: Literal["asinh_z", "quantile"] = target_space
         self.bin_width = (self.v_max - self.v_min) / self.n_bins
         self.sigma = float(sigma_ratio) * self.bin_width
         edges = torch.linspace(self.v_min, self.v_max, self.n_bins + 1)
@@ -62,26 +64,36 @@ class HLGaussNumericHead(nn.Module):
         return probs / probs.sum(dim=-1, keepdim=True)
 
     def forward_loss_sum(
-        self, h_sel: torch.Tensor, concept_emb_sel: torch.Tensor, num_z_target: torch.Tensor
+        self,
+        h_sel: torch.Tensor,
+        concept_emb_sel: torch.Tensor,
+        num_z_target: torch.Tensor,
+        *,
+        weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Return summed HL-Gauss NLL (+ optional expected-value Huber loss) over numeric tokens."""
+        """Return summed (optionally weighted) HL-Gauss NLL (+ optional expected-value Huber)."""
         inp = torch.cat([h_sel, concept_emb_sel], dim=-1)
         first_lin = self.proj[0]
         assert isinstance(first_lin, nn.Linear)
         if not torch.is_autocast_enabled(inp.device.type):
             inp = inp.to(first_lin.weight.dtype)
         logits = self.proj(inp)
-        u_tgt = torch.clamp(torch.asinh(num_z_target.float()), self.v_min, self.v_max)
+        if self.target_space == "quantile":
+            u_tgt = torch.clamp(num_z_target.float(), self.v_min, self.v_max)
+        else:
+            u_tgt = torch.clamp(torch.asinh(num_z_target.float()), self.v_min, self.v_max)
         target_p = self.target_distribution(u_tgt)
         log_p = F.log_softmax(logits.float(), dim=-1)
-        ce_sum = -(target_p * log_p).sum()
+        ce_vec = -(target_p * log_p).sum(dim=-1)
         if self.huber_weight > 0.0:
             probs = log_p.exp()
             u_pred = (probs * self.centers.float().unsqueeze(0)).sum(dim=-1)
-            ce_sum = ce_sum + self.huber_weight * F.smooth_l1_loss(
-                u_pred, u_tgt, beta=0.5, reduction="sum"
+            ce_vec = ce_vec + self.huber_weight * F.smooth_l1_loss(
+                u_pred, u_tgt, beta=0.5, reduction="none"
             )
-        return ce_sum
+        if weights is not None:
+            return (ce_vec * weights.float()).sum()
+        return ce_vec.sum()
 
     def _tail_u_cutoffs(
         self,
@@ -175,7 +187,25 @@ class HLGaussNumericHead(nn.Module):
         t_set = {int(t) for t in tails}
         if not t_set:
             return []
-        if val_quintiles:
+        if self.target_space == "quantile":
+            if val_quintiles:
+                q_strata: dict[int, tuple[float, float]] = {
+                    1: (0.0, 0.10),
+                    2: (0.10, 0.25),
+                    3: (0.25, 0.75),
+                    4: (0.75, 0.90),
+                    5: (0.90, 1.0),
+                }
+                raw_ivs = [q_strata[t] for t in sorted(t_set) if t in q_strata]
+            else:
+                q_tail_map: dict[int, tuple[float, float]] = {
+                    1: (0.0, 0.05),
+                    2: (0.0, float(low_q_thresh)),
+                    3: (float(high_q_thresh), 1.0),
+                    4: (0.95, 1.0),
+                }
+                raw_ivs = [q_tail_map[t] for t in sorted(t_set) if t in q_tail_map]
+        elif val_quintiles:
             u10, u25, u75, u90 = self._resolve_quintile_u_edges(quintile_u_edges)
             if quintile_u_bounds is not None:
                 u_min, u_max, s_min, s_max = quintile_u_bounds
@@ -745,14 +775,16 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
         null_denom: torch.Tensor,  # scalar fp32
         log_haz_min: float,
         chunk_s: int,
-        bin_mod: torch.Tensor | None,  # [M, K] fp32 or None
-        ctx_scale: float | None,
+        bin_mod: torch.Tensor | None = None,  # [M, K] fp32 or None
+        ctx_scale: float | None = None,
+        log_haz_max: float = 5.0,
     ) -> torch.Tensor:
         s_n, k_bins, rank = u_proj.shape
         m_tot = t_proj.shape[0]
         c_dim = o_ctx_n.shape[1]
         scale_r = rank**-0.5
         scale_c = float(c_dim**-0.5 if ctx_scale is None else ctx_scale)
+        haz_hi = float(log_haz_max)
         e0 = edges[:-1].view(1, 1, k_bins)
         e1 = edges[1:].view(1, 1, k_bins)
         tw_over_md = target_weights / (float(m_tot) * float(s_n) * null_denom.clamp(min=1e-6))
@@ -772,7 +804,7 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
                 else head_sc.unsqueeze(-1)
             )
             eta = torch.einsum("skd,md->smk", u_c, t_proj) * scale_r + eta_ctx + bias.unsqueeze(0)
-            eta = eta.clamp(log_haz_min, 5.0)
+            eta = eta.clamp(log_haz_min, haz_hi)
 
             ev_flag = torch.isfinite(ndt_c) & (ndt_c <= cc_c)
             tau = torch.where(ev_flag, ndt_c, cc_c).unsqueeze(-1)
@@ -797,6 +829,7 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             bin_mod,
         )
         ctx.log_haz_min = float(log_haz_min)
+        ctx.log_haz_max = haz_hi
         ctx.chunk_s = int(chunk_s)
         ctx.scale_c = scale_c
         return total
@@ -826,6 +859,7 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
         e0 = edges[:-1].view(1, 1, k_bins)
         e1 = edges[1:].view(1, 1, k_bins)
         log_haz_min = ctx.log_haz_min
+        log_haz_max = ctx.log_haz_max
         chunk_s = ctx.chunk_s
 
         w_scale = (
@@ -856,8 +890,7 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             eta_raw = (
                 torch.einsum("skd,md->smk", u_c, t_proj) * scale_r + eta_ctx + bias.unsqueeze(0)
             )
-            in_clamp = (eta_raw > log_haz_min) & (eta_raw < 5.0)
-            eta = eta_raw.clamp(log_haz_min, 5.0)
+            eta = eta_raw.clamp(log_haz_min, log_haz_max)
 
             ev_flag = torch.isfinite(ndt_c) & (ndt_c <= cc_c)
             tau = torch.where(ev_flag, ndt_c, cc_c).unsqueeze(-1)
@@ -865,7 +898,15 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             in_bin = ev_flag.unsqueeze(-1) & (tau > e0) & (tau <= e1)
             r = expo * torch.exp(eta)
 
-            d_eta = torch.where(in_clamp, r - in_bin.float(), torch.zeros_like(r))
+            # One-sided restoring-gradient clamp: allow gradients that pull saturated logits
+            # back into [log_haz_min, log_haz_max] while blocking outward-pushing gradients.
+            g_raw = r - in_bin.float()
+            pass_grad = (
+                ((eta_raw > log_haz_min) & (eta_raw < log_haz_max))
+                | ((eta_raw >= log_haz_max) & (g_raw > 0.0))
+                | ((eta_raw <= log_haz_min) & (g_raw < 0.0))
+            )
+            d_eta = torch.where(pass_grad, g_raw, torch.zeros_like(g_raw))
             d_eta = d_eta * w_scale.view(1, m_tot, 1)
 
             d_b.add_(d_eta.sum(dim=0))
@@ -880,7 +921,7 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             d_o[i0:i1] = (d_head @ q_ctx) * scale_c
             d_q.add_((d_head.t() @ o_c) * scale_c)
 
-        return (d_u, d_t, d_o, d_q, d_b, None, None, None, None, None, None, None, d_bm, None)
+        return (d_u, d_t, d_o, d_q, d_b, None, None, None, None, None, None, None, d_bm, None, None)
 
 
 class ApolloQuerySurvHead(nn.Module):
@@ -921,6 +962,7 @@ class ApolloQuerySurvHead(nn.Module):
         n_tail_roles: int = 6,
         soft_code_emb_grad: float = 0.2,
         log_haz_min: float = -25.0,
+        log_haz_max: float | None = None,
         open_vocab: bool = True,
         open_vocab_weight: float = 0.25,
         open_vocab_neg: int = 256,
@@ -935,11 +977,18 @@ class ApolloQuerySurvHead(nn.Module):
         self.rank = int(rank)
         self.soft_code_emb_grad = float(soft_code_emb_grad)
         self.log_haz_min = float(log_haz_min)
+        self.gated_interaction = bool(gated_interaction)
+        self.log_haz_max = (
+            float(7.0 if self.gated_interaction else 5.0)
+            if log_haz_max is None
+            else float(log_haz_max)
+        )
         self.open_vocab = bool(open_vocab)
         self.open_vocab_weight = float(open_vocab_weight)
         self.open_vocab_neg = int(open_vocab_neg)
-        self.gated_interaction = bool(gated_interaction)
         self._h_max = float(edges_days[-1])
+        self._last_loss_core_t: torch.Tensor | None = None
+        self._last_loss_tail_t: torch.Tensor | None = None
 
         self.register_buffer(
             "edges", torch.tensor(edges_days, dtype=torch.float32), persistent=True
@@ -997,34 +1046,36 @@ class ApolloQuerySurvHead(nn.Module):
         nn.init.normal_(self.w_u.weight, mean=0.0, std=0.02)
 
         if self.gated_interaction:
-            # Multiplicative (code, tail) FiLM + residual SiLU query MLP + gated temporal-head
-            # mixture with per-horizon modulation (eliminates additive lab-quintile collapse).
+            # Pre-normed multiplicative (code, tail) FiLM + residual SiLU query MLP +
+            # L2-normalized per-head gated temporal readout + sign-free horizon modulation.
             self.tail_scale: nn.Embedding | None = nn.Embedding(
                 int(n_tail_roles), self.hidden_size
             )
             nn.init.zeros_(self.tail_scale.weight)
+            self.q_in_norm: RMSNorm | None = RMSNorm(self.hidden_size)
             q_mid = min(512, self.hidden_size)
             self.q_mlp_up: nn.Linear | None = nn.Linear(self.hidden_size, q_mid, bias=False)
             self.q_mlp_down: nn.Linear | None = nn.Linear(q_mid, self.hidden_size, bias=False)
             self.q_out_norm: RMSNorm | None = RMSNorm(self.hidden_size)
             nn.init.normal_(self.q_mlp_up.weight, mean=0.0, std=0.02)
-            nn.init.zeros_(self.q_mlp_down.weight)
+            nn.init.normal_(self.q_mlp_down.weight, mean=0.0, std=0.01)
             self.w_head_gate: nn.Linear | None = nn.Linear(
                 self.hidden_size, self.pooler.n_queries, bias=True
             )
             self.w_head_v: nn.Linear | None = nn.Linear(
-                self.hidden_size, self.pooler.d_v, bias=False
+                self.hidden_size, self.pooler.ctx_dim, bias=False
             )
             self.w_head_bin: nn.Linear | None = nn.Linear(
                 self.hidden_size, self.n_bins, bias=False
             )
             nn.init.normal_(self.w_head_gate.weight, mean=0.0, std=0.02)
             nn.init.zeros_(self.w_head_gate.bias)
-            nn.init.zeros_(self.w_head_v.weight)
+            nn.init.normal_(self.w_head_v.weight, mean=0.0, std=0.01)
             nn.init.zeros_(self.w_head_bin.weight)
             self.w_q_ctx: nn.Linear | None = None
         else:
             self.tail_scale = None
+            self.q_in_norm = None
             self.q_mlp_up = None
             self.q_mlp_down = None
             self.q_out_norm = None
@@ -1153,47 +1204,57 @@ class ApolloQuerySurvHead(nn.Module):
     def _compose_query_emb(
         self, code_embs: torch.Tensor, tail_ids: torch.Tensor | int
     ) -> torch.Tensor:
-        """Compose concept and lab-stratum embeddings (FiLM when ``gated_interaction=True``)."""
+        """Compose concept and lab-stratum embeddings (pre-normed FiLM when gated)."""
         c_f = code_embs.float()
         if isinstance(tail_ids, int):
             t_b = self.tail_emb.weight[tail_ids].float()
             if c_f.ndim == 2:
                 t_b = t_b.unsqueeze(0)
             if self.gated_interaction and self.tail_scale is not None:
+                # Pre-normalize tied code_emb (RMS ~0.02-0.04) before FiLM so multiplicative
+                # tail_scale and additive tail_emb have matched O(1) Jacobians.
+                c_n = self.concept_norm(c_f)
                 t_s = self.tail_scale.weight[tail_ids].float()
                 if c_f.ndim == 2:
                     t_s = t_s.unsqueeze(0)
-                return c_f * (1.0 + t_s) + t_b
+                return c_n * (1.0 + t_s) + t_b
             return c_f + t_b
         t_b = self.tail_emb(tail_ids).float()
         if self.gated_interaction and self.tail_scale is not None:
+            c_n = self.concept_norm(c_f)
             t_s = self.tail_scale(tail_ids).float()
-            return c_f * (1.0 + t_s) + t_b
+            return c_n * (1.0 + t_s) + t_b
         return c_f + t_b
 
     def _project_queries(
         self, query_embs: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, float]:
         """Project query embeddings ``[Q, H]`` -> ``(t_proj, w_q, bin_mod, ctx_scale)``."""
-        e_n = self.concept_norm(query_embs.float())
         if self.gated_interaction:
             assert (
-                self.q_mlp_up is not None
+                self.q_in_norm is not None
+                and self.q_mlp_up is not None
                 and self.q_mlp_down is not None
                 and self.q_out_norm is not None
                 and self.w_head_gate is not None
                 and self.w_head_v is not None
                 and self.w_head_bin is not None
             )
+            e_n = self.q_in_norm(query_embs.float())
             e_q = self.q_out_norm(e_n + self.q_mlp_down(F.silu(self.q_mlp_up(e_n))))
             t_proj = self.w_e(e_q).float()
+            # Unit L2-norm temporal head gate keeps Var(head_sc) invariant to sharpness;
+            # per-head w_head_v gives each temporal band its own concept-specific d_v readout.
             gamma = F.softmax(self.w_head_gate(e_q).float(), dim=-1)  # [Q, K_q]
-            q_v = self.w_head_v(e_q).float()  # [Q, d_v]
-            w_q = (gamma.unsqueeze(-1) * q_v.unsqueeze(1)).reshape(
-                e_q.shape[0], self.pooler.ctx_dim
+            gamma = gamma / gamma.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+            q_v = self.w_head_v(e_q).float().view(
+                e_q.shape[0], self.pooler.n_queries, self.pooler.d_v
             )
-            bin_mod = 1.0 + torch.tanh(self.w_head_bin(e_q).float())  # [Q, K], init=1.0
+            w_q = (gamma.unsqueeze(-1) * q_v).reshape(e_q.shape[0], self.pooler.ctx_dim)
+            # Sign-unconstrained horizon modulation in (-1, 3), initialized at 1.0
+            bin_mod = 1.0 + 2.0 * torch.tanh(self.w_head_bin(e_q).float())  # [Q, K]
             return t_proj, w_q, bin_mod, float(self.pooler.d_v**-0.5)
+        e_n = self.concept_norm(query_embs.float())
         assert self.w_q_ctx is not None
         t_proj = self.w_e(e_n).float()
         q_ctx = self.w_q_ctx(e_n).float()
@@ -1220,7 +1281,7 @@ class ApolloQuerySurvHead(nn.Module):
                 + eta_ctx
                 + base_log_haz.float().unsqueeze(0)
             )
-            return eta.clamp(self.log_haz_min, 5.0)
+            return eta.clamp(self.log_haz_min, self.log_haz_max)
 
     def forward_loss(
         self,
@@ -1282,6 +1343,7 @@ class ApolloQuerySurvHead(nn.Module):
                 512,
                 bin_mod,
                 scale_c,
+                self.log_haz_max,
             )
 
             loss_tail = loss_core * 0.0 + self.tail_bin_bias.sum() * 0.0
@@ -1291,7 +1353,15 @@ class ApolloQuerySurvHead(nn.Module):
                 and batch.surv_tail_codes is not None
                 and batch.surv_tail_dt is not None
             ):
-                # 1) Exact positives over pre-packed non-zero tail hits
+                e0_s = self.edges[:-1].view(1, k_bins)
+                e1_s = self.edges[1:].view(1, k_bins)
+                with torch.no_grad():
+                    expo_s = (torch.minimum(c_cap, e1_s) - e0_s).clamp(min=0.0)
+
+                # Unbiased reservoir-Horvitz-Thompson decomposition:
+                #   L_s = sum_{c in V_tail} H_{sc}(C_s) + sum_{c in P_s} (l^+_{sc} - H_{sc}(C_s))
+                # Eliminates the #9+ truncated-positive negative-suppression bias and removes the
+                # is_hit mask tensor completely.
                 if batch.surv_tail_pos_s is not None and batch.surv_tail_pos_s.numel() > 0:
                     s_i = batch.surv_tail_pos_s
                     c_i = batch.surv_tail_pos_c
@@ -1308,23 +1378,27 @@ class ApolloQuerySurvHead(nn.Module):
                         torch.einsum("pkd,pd->pk", u_proj[s_i], t_p) * (self.rank**-0.5)
                         + eta_ctx_p
                         + base_p
-                    ).clamp(self.log_haz_min, 5.0)
+                    ).clamp(self.log_haz_min, self.log_haz_max)
                     with torch.no_grad():
-                        e0_p = self.edges[:-1].view(1, k_bins)
-                        e1_p = self.edges[1:].view(1, k_bins)
                         tau_p = dt_i.float().clamp(min=1e-4, max=self._h_max).unsqueeze(-1)
-                        expo_p = (torch.minimum(tau_p, e1_p) - e0_p).clamp(min=0.0)
-                        in_b_p = (tau_p > e0_p) & (tau_p <= e1_p)
+                        expo_p = (torch.minimum(tau_p, e1_s) - e0_s).clamp(min=0.0)
+                        expo_cens_p = expo_s[s_i]
+                        in_b_p = (tau_p > e0_s) & (tau_p <= e1_s)
                         log_expo_p = torch.where(
                             in_b_p, torch.log(expo_p.clamp(min=1e-7)), torch.zeros_like(expo_p)
                         )
-                    r_p = expo_p * torch.exp(eta_p)
+                    exp_eta_p = torch.exp(eta_p)
+                    r_p = expo_p * exp_eta_p
                     dev_p = torch.where(in_b_p, r_p - 1.0 - (eta_p + log_expo_p), r_p).sum(dim=-1)
-                    pos_term = dev_p.sum() / float(s_n)
+                    h_cens_p = (expo_cens_p * exp_eta_p).sum(dim=-1)
+                    corr_p = dev_p - h_cens_p
+                    if batch.surv_tail_pos_inv_p is not None:
+                        corr_p = corr_p * batch.surv_tail_pos_inv_p.float()
+                    pos_term = corr_p.sum() / float(s_n)
                 else:
                     pos_term = loss_core * 0.0
 
-                # 2) Rate-proportional Horvitz-Thompson negatives
+                # Unbiased Hansen-Hurwitz estimate of sum_{c in V_tail} H_{sc}(C_s)
                 k_neg = int(self.open_vocab_neg)
                 neg_codes = torch.multinomial(
                     self.tail_sample_prob_v, num_samples=k_neg, replacement=True
@@ -1336,19 +1410,13 @@ class ApolloQuerySurvHead(nn.Module):
                 ) + self.tail_bin_bias.float().unsqueeze(0)
                 eta_neg = self.score_queries_from_u(u_proj, o_ctx_n, e_neg, base_neg)
 
-                with torch.no_grad():
-                    e0_s = self.edges[:-1].view(1, k_bins)
-                    e1_s = self.edges[1:].view(1, k_bins)
-                    expo_s = (torch.minimum(c_cap, e1_s) - e0_s).clamp(min=0.0)
-                    is_hit = (
-                        batch.surv_tail_codes.unsqueeze(-1) == neg_codes.view(1, 1, k_neg)
-                    ).any(dim=1)
-
                 r_neg = (expo_s.unsqueeze(1) * torch.exp(eta_neg)).sum(dim=-1)
-                w_ht = (~is_hit).float() / (float(k_neg) * neg_q.unsqueeze(0))
+                w_ht = 1.0 / (float(k_neg) * neg_q.unsqueeze(0))
                 neg_term = (r_neg * w_ht).sum(dim=-1).mean()
                 loss_tail = (pos_term + neg_term) / self.tail_null_denom.float().clamp(min=1e-3)
 
+            self._last_loss_core_t = loss_core.detach()
+            self._last_loss_tail_t = loss_tail.detach()
             return loss_core + self.open_vocab_weight * loss_tail
 
     @torch.no_grad()

@@ -71,6 +71,7 @@ class MotorPretrainDataset(Dataset[dict[str, Any]]):
             rollup_ancestors=self.rollup_ancestors,
             dedup_same_day=bool(dedup_same_day),
             emit_age_days=True,
+            compute_delta_z=False,
         )
         self.exact_lens = self._base.exact_lens
 
@@ -104,4 +105,5 @@ class MotorDownstreamDataset(ContinuousDownstreamDataset):
             code_remap=code_remap,
             dedup_same_day=bool(dedup_same_day),
             emit_age_days=True,
+            compute_delta_z=False,
         )

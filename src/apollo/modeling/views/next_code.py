@@ -34,6 +34,7 @@ class ClmbrPretrainDataset(Dataset[dict[str, Any]]):
             code_remap=code_remap,
             dedup_same_day=dedup_same_day,
             emit_age_days=True,
+            compute_delta_z=False,
         )
         self.exact_lens = self._inner.exact_lens
 
@@ -67,4 +68,5 @@ class ClmbrDownstreamDataset(ContinuousDownstreamDataset):
             code_remap=code_remap,
             dedup_same_day=dedup_same_day,
             emit_age_days=True,
+            compute_delta_z=False,
         )

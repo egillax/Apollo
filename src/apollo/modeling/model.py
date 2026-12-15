@@ -159,7 +159,10 @@ class ApolloFoundationModel(nn.Module):
         )
         self.backbone = build_backbone(spec)
 
-        if spec.use_deep_x0_bridge:
+        use_lm_bridge = (
+            spec.use_deep_x0_bridge if spec.use_lm_bridge is None else bool(spec.use_lm_bridge)
+        )
+        if use_lm_bridge:
             self.lm_bridge_norm: RMSNorm | None = RMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
             self.lm_bridge: SwiGLU | None = SwiGLU(
                 spec.hidden_size, spec.hidden_size, dropout=spec.dropout
@@ -179,7 +182,17 @@ class ApolloFoundationModel(nn.Module):
         else:
             nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
 
-        if spec.use_obj_num_v3:
+        if spec.val_head_target == "quantile":
+            self.val_head = HLGaussNumericHead(
+                spec.hidden_size,
+                n_bins=spec.num_hl_bins,
+                v_min=0.0,
+                v_max=1.0,
+                sigma_ratio=0.75,
+                huber_weight=0.0,
+                target_space="quantile",
+            )
+        elif spec.use_obj_num_v3:
             self.val_head = HLGaussNumericHead(
                 spec.hidden_size,
                 n_bins=spec.num_hl_bins,
@@ -187,6 +200,7 @@ class ApolloFoundationModel(nn.Module):
                 v_max=3.75,
                 sigma_ratio=0.50,
                 huber_weight=0.25,
+                target_space="asinh_z",
             )
         else:
             self.val_head = HLGaussNumericHead(spec.hidden_size, n_bins=spec.num_hl_bins)
@@ -250,6 +264,11 @@ class ApolloFoundationModel(nn.Module):
         """Encode a packed EHR batch into top-layer contextual hidden states ``[1, T, H]``."""
         c_t = self.time_plr(batch.dt_min, batch.age_yrs)
         x0 = self.input_emb(batch, c_t)
+        age_days = (
+            batch.age_days
+            if batch.age_days is not None
+            else (batch.age_yrs * 365.25 if self.spec.use_age_rope else None)
+        )
         h = self.backbone.forward_packed(
             x0,
             time_min=batch.time_min,
@@ -259,6 +278,7 @@ class ApolloFoundationModel(nn.Module):
             c_t=c_t,
             dt_min=batch.dt_min,
             is_prefix_1d=batch.is_prefix[0],
+            age_days=age_days,
         )
         if return_x0:
             return h, x0
@@ -311,6 +331,8 @@ class ApolloFoundationModel(nn.Module):
                 "loss_val": 0.0,
                 "loss_dt": 0.0,
                 "loss_surv": 0.0,
+                "loss_surv_core": 0.0,
+                "loss_surv_tail": 0.0,
                 "n_tok": 0.0,
             }
 
@@ -322,7 +344,10 @@ class ApolloFoundationModel(nn.Module):
 
         if self.dt_gen_head is not None and self.next_t_proj is not None:
             age_k = batch.age_yrs[0, 1:][keep]
-            loss_dt = self.dt_gen_head.forward_loss_sum(h_k, dt_k) / denom_k
+            loss_dt = (
+                float(self.spec.dt_loss_weight)
+                * (self.dt_gen_head.forward_loss_sum(h_k, dt_k) / denom_k)
+            )
             c_next = self.time_plr(dt_k, age_k)
             c_in = (
                 c_next
@@ -359,14 +384,26 @@ class ApolloFoundationModel(nn.Module):
             else:
                 c_emb = c_raw.detach()
                 h_val = h_k[has_v_in_k]
-            loss_val_sum = self.val_head.forward_loss_sum(
-                h_val, c_emb, batch.num_z[0, 1:][keep][has_v_in_k]
+            num_tgt = (
+                batch.num_q[0, 1:][keep][has_v_in_k]
+                if self.spec.val_head_target == "quantile"
+                else batch.num_z[0, 1:][keep][has_v_in_k]
             )
+            dt0_w = float(self.spec.val_dt0_weight)
+            if dt0_w != 1.0:
+                w_val = torch.where(dt_k[has_v_in_k].float() <= 0.0, dt0_w, 1.0)
+                loss_val_sum = self.val_head.forward_loss_sum(
+                    h_val, c_emb, num_tgt, weights=w_val
+                )
+                val_denom = w_val.sum().clamp(min=1e-6)
+            else:
+                loss_val_sum = self.val_head.forward_loss_sum(h_val, c_emb, num_tgt)
+                val_denom = float(n_num)
             loss_val_per_num = (
-                float(loss_val_sum.detach()) / float(n_num) if return_metrics else 0.0
+                float(loss_val_sum.detach()) / float(val_denom) if return_metrics else 0.0
             )
             if v3_obj:
-                loss_val = float(self.spec.val_loss_weight) * (loss_val_sum / float(n_num))
+                loss_val = float(self.spec.val_loss_weight) * (loss_val_sum / val_denom)
             else:
                 loss_val = loss_val_sum / denom_k
         else:
@@ -390,6 +427,16 @@ class ApolloFoundationModel(nn.Module):
         if not return_metrics:
             return total, {"n_tok": float(n_k)}
 
+        loss_surv_core_val = 0.0
+        loss_surv_tail_val = 0.0
+        if isinstance(self.surv_head, ApolloQuerySurvHead) and loss_surv_t is not None:
+            if self.surv_head._last_loss_core_t is not None:
+                loss_surv_core_val = float(self.surv_head._last_loss_core_t)
+            if self.surv_head._last_loss_tail_t is not None:
+                loss_surv_tail_val = float(self.surv_head._last_loss_tail_t)
+        elif loss_surv_t is not None:
+            loss_surv_core_val = float(loss_surv_t.detach())
+
         metrics: dict[str, float] = {
             "loss_total": float(total.detach()),
             "loss_event": float(loss_event.detach()),
@@ -398,6 +445,8 @@ class ApolloFoundationModel(nn.Module):
             "loss_val_per_num": loss_val_per_num,
             "loss_dt": float(loss_dt.detach()),
             "loss_surv": float(loss_surv_t.detach()) if loss_surv_t is not None else 0.0,
+            "loss_surv_core": loss_surv_core_val,
+            "loss_surv_tail": loss_surv_tail_val,
             "n_tok": float(n_k),
         }
         return total, metrics

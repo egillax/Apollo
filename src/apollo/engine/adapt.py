@@ -275,9 +275,11 @@ def build_llrd_optimizer(
     lr_attn: float | None = None,
     lr_plr: float | None = None,
     backbone_weight_decay: float | None = None,
+    head_weight_decay: float | None = None,
 ) -> torch.optim.AdamW:
     """Build AdamW optimizer with layer-wise learning rate decay (LLRD) and bias/norm exclusion."""
     bb_wd = float(weight_decay if backbone_weight_decay is None else backbone_weight_decay)
+    h_wd = float(weight_decay if head_weight_decay is None else head_weight_decay)
     a_lr = float(lr_head if lr_attn is None else lr_attn)
     groups: list[dict[str, Any]] = []
     seen: set[int] = set()
@@ -323,39 +325,42 @@ def build_llrd_optimizer(
         cb = clf.motor_canon_surv.cause_bias
         if cw.requires_grad and id(cw) not in seen:
             seen.add(id(cw))
-            groups.append({"params": [cw], "lr": lr_head, "weight_decay": weight_decay})
+            groups.append({"params": [cw], "lr": lr_head, "weight_decay": h_wd})
         if cb.requires_grad and id(cb) not in seen:
             seen.add(id(cb))
             groups.append({"params": [cb], "lr": lr_head, "weight_decay": 0.0})
     elif clf.canon_lin is not None:
-        add_mod(clf.canon_lin, lr_head, wd=weight_decay)
+        add_mod(clf.canon_lin, lr_head, wd=h_wd)
     elif clf.prompt_head is not None:
-        add_mod(clf.prompt_head, lr_head, wd=weight_decay)
-        add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
+        add_mod(clf.prompt_head, lr_head, wd=h_wd)
+        add_mod(clf.query_time_plr, a_lr, wd=h_wd)
         surv_h = getattr(clf.model, "surv_head", None)
         if isinstance(surv_h, nn.Module):
-            add_mod(surv_h, a_lr, wd=weight_decay)
+            add_mod(surv_h, a_lr, wd=bb_wd)
     elif clf.v3_pool is not None:
-        add_mod(clf.v3_pool, a_lr, wd=weight_decay)
-        add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
+        add_mod(clf.v3_pool, a_lr, wd=h_wd)
+        add_mod(clf.query_time_plr, a_lr, wd=h_wd)
         add_mod(clf.v3_ctx_norm, a_lr, wd=0.0)
         add_mod(clf.v3_hlast_norm, a_lr, wd=0.0)
         add_mod(clf.v3_q_norm, a_lr, wd=0.0)
-        add_mod(clf.v3_hlast_proj, lr_head, wd=weight_decay)
-        add_mod(clf.v3_head, lr_head, wd=weight_decay)
+        add_mod(clf.v3_hlast_proj, lr_head, wd=h_wd)
+        add_mod(clf.v3_head, lr_head, wd=h_wd)
     elif clf.s4_pool is not None:
-        add_mod(clf.s4_pool, a_lr, wd=weight_decay)
-        add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
+        add_mod(clf.s4_pool, a_lr, wd=h_wd)
+        add_mod(clf.query_time_plr, a_lr, wd=h_wd)
         add_mod(clf.s4_ctx_norm, a_lr, wd=0.0)
         add_mod(clf.s4_hlast_norm, a_lr, wd=0.0)
         add_mod(clf.s4_q_norm, a_lr, wd=0.0)
-        add_mod(clf.s4_hlast_proj, lr_head, wd=weight_decay)
-        add_mod(clf.s4_head, lr_head, wd=weight_decay)
+        # Warm-started s4_hlast_proj belongs to the pretrained QuerySurv pooler -> route to a_lr
+        hlast_lr = a_lr if clf.warmstarted_from_query_surv else lr_head
+        add_mod(clf.s4_hlast_proj, hlast_lr, wd=h_wd)
+        add_mod(clf.s4_head, lr_head, wd=h_wd)
+        add_mod(clf.s4_hlast_skip, lr_head, wd=h_wd)
     else:
-        add_mod(clf.ep_pool, a_lr, wd=weight_decay)
-        add_mod(clf.query_time_plr, a_lr, wd=weight_decay)
+        add_mod(clf.ep_pool, a_lr, wd=h_wd)
+        add_mod(clf.query_time_plr, a_lr, wd=h_wd)
         add_mod(clf.ep_norm, a_lr, wd=0.0)
-        add_mod(clf.ep_head, lr_head, wd=weight_decay)
+        add_mod(clf.ep_head, lr_head, wd=h_wd)
 
     layers = clf.model.backbone.layers
     n_layers = len(layers)
@@ -1821,6 +1826,9 @@ def run_adapt(
         init_log_haz=init_log_haz,
         readout=readout_kind,
         warmstart_ep=spec.warmstart_ep,
+        structured_head_hidden_dim=spec.structured_head_hidden_dim,
+        structured_hlast_skip=spec.structured_hlast_skip,
+        prompt_n_queries=spec.prompt_n_queries,
     ).to(device=dev, dtype=torch.float32)
     if clf.warmstarted_from_query_surv:
         print(
@@ -1968,6 +1976,12 @@ def run_adapt(
         "pos_tu": int(cohort["tuning"].labels.sum()),
         "seed": int(spec.seed),
     }
+    if int(spec.structured_head_hidden_dim) != 64:
+        cache_fingerprint["structured_head_hidden_dim"] = int(spec.structured_head_hidden_dim)
+    if bool(spec.structured_hlast_skip):
+        cache_fingerprint["structured_hlast_skip"] = True
+    if int(spec.prompt_n_queries) != 1:
+        cache_fingerprint["prompt_n_queries"] = int(spec.prompt_n_queries)
 
     # Materialize tuning eval packs once in pinned CPU RAM when compact (avoids worker respawns)
     tu_batches_cache = _build_eval_batch_cache(
@@ -2153,11 +2167,11 @@ def run_adapt(
         opt_a = torch.optim.AdamW(
             probe_groups, betas=(0.9, 0.95), eps=1e-8, fused=_all_params_cuda(probe_groups)
         )
-        ap_pack = (
-            eval_pack
-            if (float(ds["train"].exact_lens.sum()) / max(1, eval_pack) >= 40.0)
-            else pack_tokens
-        )
+        # Decouple Stage-1 probe training pack size from inference eval_pack so large-VRAM GPUs
+        # (which auto-scale eval_pack to 98K) do not halve probe optimizer steps per epoch.
+        ap_pack = pack_tokens
+        if float(ds["train"].exact_lens.sum()) / max(1, ap_pack) < 40.0:
+            ap_pack = max(min_pack, min(ap_pack, 16384))
         ap_sampler = PackedBatchSampler(
             ds["train"].exact_lens, pack_tokens=ap_pack, shuffle=True, seed=spec.seed
         )
@@ -2286,7 +2300,9 @@ def run_adapt(
                 u_tr_dev, o_tr_dev = u_tr_c.to(dev), o_tr_c.to(dev)
             else:
                 u_tr_dev, o_tr_dev = u_tr_c, o_tr_c
-            zeros_base = torch.zeros((1, qs.n_bins), device=dev, dtype=torch.float32)
+            zeros_base = torch.zeros(
+                (prompt_head.n_prompts, qs.n_bins), device=dev, dtype=torch.float32
+            )
 
             @torch.no_grad()
             def _score_pp_cache(u_src: torch.Tensor, o_src: torch.Tensor) -> NDArray[np.float64]:
@@ -2301,9 +2317,9 @@ def run_adapt(
                     i1 = min(n_e, i0 + 4096)
                     ub = u_src[i0:i1].to(dev, non_blocking=True)
                     ob = o_src[i0:i1].to(dev, non_blocking=True)
-                    eta = qs.score_queries_from_u(ub, ob, prompt_head.prompt_emb, zeros_base)[
-                        :, 0, :
-                    ]
+                    eta = qs.score_queries_from_u(
+                        ub, ob, prompt_head.prompt_emb, zeros_base
+                    ).reshape(i1 - i0, -1)
                     raw_e = prompt_head.bin_mix(eta.float()).float()
                     if clf.task_type == "binary":
                         out_e[i0:i1] = (
@@ -2329,9 +2345,9 @@ def run_adapt(
                     r_src = ridx_dev if u_tr_dev.device.type == dev.type else ridx_cpu
                     ub = u_tr_dev[r_src].to(dev, non_blocking=True)
                     ob = o_tr_dev[r_src].to(dev, non_blocking=True)
-                    eta = qs.score_queries_from_u(ub, ob, prompt_head.prompt_emb, zeros_base)[
-                        :, 0, :
-                    ]
+                    eta = qs.score_queries_from_u(
+                        ub, ob, prompt_head.prompt_emb, zeros_base
+                    ).reshape(int(ridx_dev.numel()), -1)
                     raw_l = prompt_head.bin_mix(eta.float()).float()
                     logits = (
                         raw_l.squeeze(-1)
@@ -2734,6 +2750,8 @@ def run_adapt(
         for p in clf.parameters():
             p.requires_grad = True
         use_l2_sp = spec.l2_sp > 0.0
+        eff_l2_sp_head = float(spec.l2_sp if spec.l2_sp_head is None else spec.l2_sp_head)
+        use_head_l2_sp = eff_l2_sp_head > 0.0 and warm_preds_tu is not None
         opt = build_llrd_optimizer(
             clf,
             lr_backbone=spec.lr_backbone,
@@ -2743,31 +2761,65 @@ def run_adapt(
             lr_attn=spec.lr_attn,
             lr_plr=spec.lr_plr if spec.lr_plr > 0.0 else None,
             backbone_weight_decay=0.0 if use_l2_sp else spec.weight_decay,
+            head_weight_decay=0.0 if use_head_l2_sp else spec.weight_decay,
         )
-        l2_sp_groups: list[tuple[dict[str, Any], list[torch.Tensor], list[torch.Tensor]]] = []
-        if use_l2_sp:
+        l2_sp_groups: list[
+            tuple[dict[str, Any], list[torch.Tensor], list[torch.Tensor], float]
+        ] = []
+        if use_l2_sp or use_head_l2_sp:
             bb_anchor: dict[int, torch.Tensor] = {}
-            for name, p in clf.model.named_parameters():
-                is_emb = (
-                "code_emb" in name
-                or "tail_emb" in name
-                or "tail_scale" in name
-                or "num_decile" in name
-            )
-                is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
-                is_scale = "x0_res_scale" in name or "x0_in_scale" in name
-                if p.requires_grad and p.ndim >= 2 and not is_emb and not is_bias and not is_scale:
-                    bb_anchor[id(p)] = p.detach().clone()
-            if (
-                clf.motor_canon_surv is not None
-                and clf.motor_canon_surv.final_layer.weight.requires_grad
-            ):
-                fl_w = clf.motor_canon_surv.final_layer.weight
-                bb_anchor[id(fl_w)] = fl_w.detach().clone()
+            head_anchor: dict[int, torch.Tensor] = {}
+            if use_l2_sp:
+                for name, p in clf.model.named_parameters():
+                    is_emb = (
+                        "code_emb" in name
+                        or "tail_emb" in name
+                        or "tail_scale" in name
+                        or "num_decile" in name
+                    )
+                    is_bias = name.endswith(".bias") or name.endswith("_bias") or name == "bias"
+                    is_scale = "x0_res_scale" in name or "x0_in_scale" in name
+                    if (
+                        p.requires_grad
+                        and p.ndim >= 2
+                        and not is_emb
+                        and not is_bias
+                        and not is_scale
+                    ):
+                        bb_anchor[id(p)] = p.detach().clone()
+                if (
+                    clf.motor_canon_surv is not None
+                    and clf.motor_canon_surv.final_layer.weight.requires_grad
+                ):
+                    fl_w = clf.motor_canon_surv.final_layer.weight
+                    bb_anchor[id(fl_w)] = fl_w.detach().clone()
+            if use_head_l2_sp:
+                for mod in head_mods:
+                    for name, p in mod.named_parameters():
+                        if id(p) in bb_anchor or id(p) in head_anchor:
+                            continue
+                        is_emb = (
+                            "code_emb" in name
+                            or "tail_emb" in name
+                            or "tail_scale" in name
+                            or "num_decile" in name
+                        )
+                        is_bias = (
+                            name.endswith(".bias") or name.endswith("_bias") or name == "bias"
+                        )
+                        if p.requires_grad and p.ndim >= 2 and not is_emb and not is_bias:
+                            head_anchor[id(p)] = p.detach().clone()
             for pg in opt.param_groups:
-                ps = [p for p in pg["params"] if id(p) in bb_anchor]
-                if ps:
-                    l2_sp_groups.append((pg, ps, [bb_anchor[id(p)] for p in ps]))
+                ps_bb = [p for p in pg["params"] if id(p) in bb_anchor]
+                if ps_bb:
+                    l2_sp_groups.append(
+                        (pg, ps_bb, [bb_anchor[id(p)] for p in ps_bb], float(spec.l2_sp))
+                    )
+                ps_hd = [p for p in pg["params"] if id(p) in head_anchor]
+                if ps_hd:
+                    l2_sp_groups.append(
+                        (pg, ps_hd, [head_anchor[id(p)] for p in ps_hd], eff_l2_sp_head)
+                    )
 
         use_ema = spec.ema_decay > 0.0
         ema_shadow: dict[str, torch.Tensor] | None = (
@@ -2916,10 +2968,10 @@ def run_adapt(
                     opt.zero_grad(set_to_none=True)
                     raise TrainingError(f"Non-finite fine-tune grad_norm at step={gstep + 1}")
                 opt.step()
-                if use_l2_sp and l2_sp_groups:
+                if l2_sp_groups:
                     with torch.no_grad():
-                        for pg, ps, p0s in l2_sp_groups:
-                            step_sp = min(0.5, float(pg["lr"]) * spec.l2_sp)
+                        for pg, ps, p0s, sp_coeff in l2_sp_groups:
+                            step_sp = min(0.5, float(pg["lr"]) * sp_coeff)
                             if step_sp > 0.0:
                                 torch._foreach_lerp_(ps, p0s, step_sp)
                 opt.zero_grad(set_to_none=True)

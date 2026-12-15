@@ -98,14 +98,20 @@ class ModelSpec:
     use_time_bias: bool = True
     use_rope: bool = True
     use_age_rope: bool = False
+    use_time_rope_min: bool = False
+    swa_window: int = 0
     use_ada_rmsnorm: bool = True
     use_resformer: bool = True
     learnable_time_slopes: bool = False
     use_ct_gdn2: bool = False
     use_deep_x0_bridge: bool = False
+    use_lm_bridge: bool | None = None
     use_prefix_exempt_alibi: bool = False
     use_obj_num_v3: bool = False
+    val_head_target: Literal["asinh_z", "quantile"] = "asinh_z"
     val_loss_weight: float = 0.5
+    val_dt0_weight: float = 1.0
+    dt_loss_weight: float = 1.0
     film_alpha_beta: float = 0.05
     num_hl_bins: int = 48
     use_gen_dt: bool = True
@@ -163,6 +169,16 @@ class ModelSpec:
             raise SpecError(f"gdn_expand_v must be > 0, got {self.gdn_expand_v}")
         if self.val_loss_weight < 0.0:
             raise SpecError(f"val_loss_weight must be >= 0, got {self.val_loss_weight}")
+        if self.val_dt0_weight < 0.0:
+            raise SpecError(f"val_dt0_weight must be >= 0, got {self.val_dt0_weight}")
+        if self.dt_loss_weight < 0.0:
+            raise SpecError(f"dt_loss_weight must be >= 0, got {self.dt_loss_weight}")
+        if self.swa_window < 0:
+            raise SpecError(f"swa_window must be >= 0, got {self.swa_window}")
+        if self.val_head_target not in ("asinh_z", "quantile"):
+            raise SpecError(
+                f"val_head_target must be 'asinh_z' or 'quantile', got {self.val_head_target!r}"
+            )
         if self.time_dim <= 0:
             raise SpecError(f"time_dim must be > 0, got {self.time_dim}")
         if not (0.0 <= self.dropout < 1.0):
@@ -301,6 +317,7 @@ class PretrainSpec:
     surv_lab_targets: int = 128
     surv_weight: float = 1.0
     surv_max_anchors_pack: int | None = None
+    surv_max_anchors_per_doc: int | None = None
     surv_tempered: bool | None = None
     snapshot_tokens: tuple[int, ...] = ()
     num_workers: int = 6
@@ -324,6 +341,10 @@ class PretrainSpec:
             raise SpecError(f"surv_code_targets must be >= 0, got {self.surv_code_targets}")
         if self.surv_max_anchors_pack is not None and self.surv_max_anchors_pack < 0:
             raise SpecError(f"surv_max_anchors_pack must be >= 0, got {self.surv_max_anchors_pack}")
+        if self.surv_max_anchors_per_doc is not None and self.surv_max_anchors_per_doc <= 0:
+            raise SpecError(
+                f"surv_max_anchors_per_doc must be > 0, got {self.surv_max_anchors_per_doc}"
+            )
         if self.warmup_steps < 0:
             raise SpecError(f"warmup_steps must be >= 0, got {self.warmup_steps}")
         if self.eval_every <= 0:
@@ -356,6 +377,9 @@ class AdaptSpec:
     attn_dq: int = 64
     attn_dv: int = 64
     attn_dropout: float = 0.1
+    structured_head_hidden_dim: int = 64
+    structured_hlast_skip: bool = False
+    prompt_n_queries: int = 1
     ep_use_x0: bool = False
     warmstart_ep: bool = True
     warmstart_pool_lr_mult: float = 0.1
@@ -378,6 +402,7 @@ class AdaptSpec:
     llrd: float = 0.90
     weight_decay: float = 0.05
     l2_sp: float = 0.0
+    l2_sp_head: float | None = None
     ema_decay: float = 0.0
     post_warmup_ema: bool = False
     ft_backbone_dropout: float = 0.0

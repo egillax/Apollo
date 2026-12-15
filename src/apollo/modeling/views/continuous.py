@@ -119,6 +119,7 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
         dedup_same_day: bool = False,
         emit_age_days: bool = False,
         compute_exact_dedup_lens: bool = True,
+        compute_delta_z: bool = True,
     ) -> None:
         self.store = store
         self.max_seq_len = int(max_seq_len)
@@ -130,6 +131,7 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
         self.rollup_ancestors = bool(rollup_ancestors and store.has_ontology)
         self.dedup_same_day = bool(dedup_same_day)
         self.emit_age_days = bool(emit_age_days)
+        self.compute_delta_z = bool(compute_delta_z)
         self.death_sec = (
             store.get_subject_death_sec(surv_spec.death_ids) if surv_spec is not None else None
         )
@@ -183,6 +185,7 @@ class ContinuousPretrainDataset(Dataset[dict[str, Any]]):
             rollup_ancestors=self.rollup_ancestors,
             dedup_same_day=self.dedup_same_day,
             emit_age_days=self.emit_age_days,
+            compute_delta_z=self.compute_delta_z,
         )
         item["row_index"] = int(index)
         return item
@@ -200,6 +203,7 @@ class ContinuousDownstreamDataset(Dataset[dict[str, Any]]):
         code_remap: NDArray[np.int32] | None = None,
         dedup_same_day: bool = False,
         emit_age_days: bool = False,
+        compute_delta_z: bool = True,
     ) -> None:
         self.store = store
         self.cohort = cohort
@@ -207,6 +211,7 @@ class ContinuousDownstreamDataset(Dataset[dict[str, Any]]):
         self.code_remap = code_remap
         self.dedup_same_day = bool(dedup_same_day)
         self.emit_age_days = bool(emit_age_days)
+        self.compute_delta_z = bool(compute_delta_z)
         self.exact_lens = np.minimum(self.max_seq_len, cohort.end_pos + 1).astype(np.int64)
 
     def __len__(self) -> int:
@@ -226,6 +231,7 @@ class ContinuousDownstreamDataset(Dataset[dict[str, Any]]):
             fallback_age_yrs=p_age,
             dedup_same_day=self.dedup_same_day,
             emit_age_days=self.emit_age_days,
+            compute_delta_z=self.compute_delta_z,
         )
         item["row_index"] = int(index)
         item["pred_gap_min"] = float(self.cohort.pred_gap_min[index])
@@ -497,7 +503,9 @@ def estimate_tail_survival_stats(
     tot_expo_days = 0.0
     n_anc = 0
     hits_v = np.zeros(v, dtype=np.float64)
-    h_max = float(surv_spec.edges_days[-1])
+    edges = np.asarray(surv_spec.edges_days, dtype=np.float64)
+    h_max = float(edges[-1])
+    sampled_pos_records: list[tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]] = []
     for idx in picks.tolist():
         it = ds[idx]
         if "surv_c_days" not in it or it["surv_c_days"].size == 0:
@@ -508,9 +516,19 @@ def estimate_tail_survival_stats(
         if "surv_tail_codes" in it and "surv_tail_dt" in it:
             tc = it["surv_tail_codes"]
             tdt = it["surv_tail_dt"]
-            ok = (tc >= 3) & (tc < v) & np.isfinite(tdt)
-            if np.any(ok):
-                np.add.at(hits_v, tc[ok], 1.0)
+            inv_p = (
+                it["surv_tail_inv_p"].astype(np.float64)
+                if "surv_tail_inv_p" in it
+                else np.ones(c_cap.size, dtype=np.float64)
+            )
+            ok_s, ok_p = np.nonzero((tc >= 3) & (tc < v) & np.isfinite(tdt))
+            if ok_s.size > 0:
+                c_hit = tc[ok_s, ok_p].astype(np.int64)
+                dt_hit = np.clip(tdt[ok_s, ok_p].astype(np.float64), 1e-4, h_max)
+                w_hit = inv_p[ok_s]
+                c_hit_cap = c_cap[ok_s]
+                np.add.at(hits_v, c_hit, w_hit)
+                sampled_pos_records.append((c_hit, dt_hit, c_hit_cap, w_hit))
 
     denom_expo = max(1.0, tot_expo_days)
     # Empirical-Bayes shrinkage blending sampled hits with unique-patient prevalence
@@ -519,15 +537,27 @@ def estimate_tail_survival_stats(
     rates = np.clip(est_hits / denom_expo, math.exp(log_haz_min), math.exp(2.0))
     null_lh = np.full(v, -12.0, dtype=np.float64)
     null_lh[tail_cids] = np.log(rates)
+    rate_v = np.exp(null_lh)
 
-    # Optimal rate-proportional proposal q_c proportional to rate_c^0.75 (minimizes HT variance)
+    # Rate-proportional proposal q_c proportional to rate_c^0.75
     prop = np.power(np.maximum(rates, 1e-12), 0.75)
     prop = prop / float(prop.sum())
 
-    # Mean null deviance per anchor across all tail codes so tail loss starts at ~1.0
+    # Exact constant-hazard Poisson deviance per anchor matching the unbiased reservoir objective:
+    #   D_0 = mean_s [ sum_{c in V_tail} lam_c * C_s
+    #                 + sum_{c in P_s} (lam_c * (tau_{sc} - C_s) - 1 - log(lam_c * E_{sc,k*})) ]
     mean_expo_per_anc = denom_expo / float(max(1, n_anc))
-    # Normalize constant-hazard Poisson deviance across tail codes so tail loss starts near ~1.0
-    null_denom = max(0.05, float(rates.sum()) * mean_expo_per_anc * 2.0)
+    pos_corr_sum = 0.0
+    e0_arr = edges[:-1]
+    for c_hit, dt_hit, c_hit_cap, w_hit in sampled_pos_records:
+        lam_h = rate_v[c_hit]
+        # Event bin index k* where e0 < tau <= e1
+        k_idx = np.clip(np.searchsorted(edges, dt_hit, side="left") - 1, 0, e0_arr.size - 1)
+        expo_ev = np.maximum(dt_hit - e0_arr[k_idx], 1e-7)
+        corr = lam_h * (dt_hit - c_hit_cap) - 1.0 - np.log(np.maximum(lam_h * expo_ev, 1e-30))
+        pos_corr_sum += float(np.sum(w_hit * corr))
+    exact_d0 = float(rates.sum()) * mean_expo_per_anc + pos_corr_sum / float(max(1, n_anc))
+    null_denom = max(0.05, exact_d0)
     return {
         "tail_code_ids": tail_cids.astype(np.int64),
         "tail_sample_prob": prop.astype(np.float32),

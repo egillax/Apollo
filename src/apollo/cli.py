@@ -192,6 +192,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_pt.add_argument("--obj-num-v3", action="store_true")
     p_pt.add_argument("--surv-rollup-ontology", action="store_true")
     p_pt.add_argument("--query-surv", action="store_true")
+    p_pt.add_argument("--no-open-vocab-tail", action="store_true")
+    p_pt.add_argument("--open-vocab-weight", type=float, default=None)
+    p_pt.add_argument("--no-deep-x0-bridge", action="store_true")
+    p_pt.add_argument("--no-lm-bridge", action="store_true")
+    p_pt.add_argument("--no-ada-rmsnorm", action="store_true")
+    p_pt.add_argument("--no-resformer", action="store_true")
+    p_pt.add_argument("--num-kv-heads", type=int, default=None)
+    p_pt.add_argument("--full-attn-every", type=int, default=None)
+    p_pt.add_argument("--swa-window", type=int, default=None)
+    p_pt.add_argument("--age-rope", action="store_true")
+    p_pt.add_argument("--time-rope-min", action="store_true")
+    p_pt.add_argument("--val-head-target", choices=("asinh_z", "quantile"), default=None)
+    p_pt.add_argument("--num-hl-bins", type=int, default=None)
+    p_pt.add_argument("--val-loss-weight", type=float, default=None)
+    p_pt.add_argument("--val-dt0-weight", type=float, default=None)
+    p_pt.add_argument("--dt-loss-weight", type=float, default=None)
     p_pt.add_argument("--snapshot-tokens", type=str, default="")
     p_pt.add_argument("--target-tokens", type=int, default=1_200_000_000)
     p_pt.add_argument("--max-seq-len", type=int, default=2048)
@@ -207,6 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pt.add_argument("--surv-lab-targets", type=int, default=128)
     p_pt.add_argument("--surv-rank", type=int, default=None)
     p_pt.add_argument("--surv-max-anchors-pack", type=int, default=None)
+    p_pt.add_argument("--surv-max-anchors-per-doc", type=int, default=None)
     p_pt.add_argument("--num-workers", type=int, default=6)
     p_pt.add_argument("--no-compile", action="store_true")
     p_pt.add_argument("--seed", type=int, default=1)
@@ -235,6 +252,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--n-queries", type=int, default=None)
     p_ad.add_argument("--attn-dq", type=int, default=None)
     p_ad.add_argument("--attn-dv", type=int, default=None)
+    p_ad.add_argument("--structured-head-hidden-dim", type=int, default=64)
+    p_ad.add_argument("--structured-hlast-skip", action="store_true")
+    p_ad.add_argument("--prompt-n-queries", type=int, default=1)
     p_ad.add_argument("--ep-use-x0", action="store_true")
     p_ad.add_argument("--no-warmstart-ep", action="store_true")
     p_ad.add_argument("--warmstart-pool-lr-mult", type=float, default=0.1)
@@ -253,6 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--ft-max-epochs", type=int, default=3)
     p_ad.add_argument("--calibrated-early-stop", action="store_true")
     p_ad.add_argument("--l2-sp", type=float, default=0.0)
+    p_ad.add_argument("--l2-sp-head", type=float, default=None)
     p_ad.add_argument("--ema-decay", type=float, default=0.0)
     p_ad.add_argument("--post-warmup-ema", action="store_true")
     p_ad.add_argument("--lr-plr", type=float, default=0.0)
@@ -324,6 +345,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--n-queries", type=int, default=None)
     p_bm.add_argument("--attn-dq", type=int, default=None)
     p_bm.add_argument("--attn-dv", type=int, default=None)
+    p_bm.add_argument("--structured-head-hidden-dim", type=int, default=64)
+    p_bm.add_argument("--structured-hlast-skip", action="store_true")
+    p_bm.add_argument("--prompt-n-queries", type=int, default=1)
     p_bm.add_argument("--ep-use-x0", action="store_true")
     p_bm.add_argument("--no-warmstart-ep", action="store_true")
     p_bm.add_argument("--warmstart-pool-lr-mult", type=float, default=0.1)
@@ -342,6 +366,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--ft-max-epochs", type=int, default=3)
     p_bm.add_argument("--calibrated-early-stop", action="store_true")
     p_bm.add_argument("--l2-sp", type=float, default=0.0)
+    p_bm.add_argument("--l2-sp-head", type=float, default=None)
     p_bm.add_argument("--ema-decay", type=float, default=0.0)
     p_bm.add_argument("--post-warmup-ema", action="store_true")
     p_bm.add_argument("--lr-plr", type=float, default=0.0)
@@ -521,6 +546,41 @@ def main(argv: list[str] | None = None) -> int:
                     rec_kw["use_obj_num_v3"] = True
             if args.surv_rollup_ontology:
                 rec_kw["surv_rollup_ontology"] = True
+            if args.no_deep_x0_bridge:
+                rec_kw["use_deep_x0_bridge"] = False
+            if args.recipe == "unified_v4" or args.query_surv:
+                if args.no_open_vocab_tail:
+                    rec_kw["surv_open_vocab"] = False
+                if args.open_vocab_weight is not None:
+                    rec_kw["query_surv_open_vocab_weight"] = float(args.open_vocab_weight)
+                if args.no_lm_bridge:
+                    rec_kw["use_lm_bridge"] = False
+                if args.no_ada_rmsnorm:
+                    rec_kw["use_ada_rmsnorm"] = False
+                if args.no_resformer:
+                    rec_kw["use_resformer"] = False
+                if args.num_kv_heads is not None:
+                    rec_kw["num_kv_heads"] = int(args.num_kv_heads)
+                if args.full_attn_every is not None:
+                    rec_kw["full_attn_every"] = int(args.full_attn_every)
+                if args.swa_window is not None:
+                    rec_kw["swa_window"] = int(args.swa_window)
+                if args.age_rope:
+                    rec_kw["use_age_rope"] = True
+                if args.time_rope_min:
+                    rec_kw["use_time_rope_min"] = True
+                if args.val_head_target is not None:
+                    rec_kw["val_head_target"] = cast(
+                        Literal["asinh_z", "quantile"], args.val_head_target
+                    )
+                if args.num_hl_bins is not None:
+                    rec_kw["num_hl_bins"] = int(args.num_hl_bins)
+                if args.val_loss_weight is not None:
+                    rec_kw["val_loss_weight"] = float(args.val_loss_weight)
+                if args.val_dt0_weight is not None:
+                    rec_kw["val_dt0_weight"] = float(args.val_dt0_weight)
+                if args.dt_loss_weight is not None:
+                    rec_kw["dt_loss_weight"] = float(args.dt_loss_weight)
         if args.surv_rank is not None:
             if args.recipe != "motor":
                 raise SpecError(
@@ -550,6 +610,7 @@ def main(argv: list[str] | None = None) -> int:
             surv_code_targets=args.surv_code_targets,
             surv_lab_targets=args.surv_lab_targets,
             surv_max_anchors_pack=args.surv_max_anchors_pack,
+            surv_max_anchors_per_doc=args.surv_max_anchors_per_doc,
             snapshot_tokens=snap_toks,
             num_workers=args.num_workers,
             compile_flex=not args.no_compile,
@@ -591,6 +652,9 @@ def main(argv: list[str] | None = None) -> int:
             n_queries=n_q,
             attn_dq=d_q,
             attn_dv=d_v,
+            structured_head_hidden_dim=int(args.structured_head_hidden_dim),
+            structured_hlast_skip=bool(args.structured_hlast_skip),
+            prompt_n_queries=int(args.prompt_n_queries),
             ep_use_x0=bool(args.ep_use_x0),
             warmstart_ep=not bool(args.no_warmstart_ep),
             warmstart_pool_lr_mult=float(args.warmstart_pool_lr_mult),
@@ -609,6 +673,7 @@ def main(argv: list[str] | None = None) -> int:
             ft_max_epochs=int(args.ft_max_epochs),
             calibrated_early_stop=bool(args.calibrated_early_stop),
             l2_sp=float(args.l2_sp),
+            l2_sp_head=(None if args.l2_sp_head is None else float(args.l2_sp_head)),
             ema_decay=float(args.ema_decay),
             post_warmup_ema=bool(args.post_warmup_ema),
             lr_plr=float(args.lr_plr),
@@ -718,6 +783,9 @@ def main(argv: list[str] | None = None) -> int:
             n_queries=n_q,
             attn_dq=d_q,
             attn_dv=d_v,
+            structured_head_hidden_dim=int(args.structured_head_hidden_dim),
+            structured_hlast_skip=bool(args.structured_hlast_skip),
+            prompt_n_queries=int(args.prompt_n_queries),
             ep_use_x0=bool(args.ep_use_x0),
             warmstart_ep=not bool(args.no_warmstart_ep),
             warmstart_pool_lr_mult=float(args.warmstart_pool_lr_mult),
@@ -736,6 +804,7 @@ def main(argv: list[str] | None = None) -> int:
             ft_max_epochs=int(args.ft_max_epochs),
             calibrated_early_stop=bool(args.calibrated_early_stop),
             l2_sp=float(args.l2_sp),
+            l2_sp_head=(None if args.l2_sp_head is None else float(args.l2_sp_head)),
             ema_decay=float(args.ema_decay),
             post_warmup_ema=bool(args.post_warmup_ema),
             lr_plr=float(args.lr_plr),
