@@ -182,27 +182,31 @@ def test_chunked_query_surv_core_grad_parity() -> None:
         assert torch.allclose(g1, g2, atol=1e-4, rtol=1e-4)
 
     # Also verify exact analytical backward with per-horizon bin_mod and custom ctx_scale
-    u3 = u.detach().clone().requires_grad_(True)
+    # (use interior scale so random draws stay inside (-25, 5); saturated restoring-clamp
+    # behavior is verified explicitly in test_chunked_query_surv_restoring_clamp_and_haz_max).
+    u3 = (u.detach() * 0.5).requires_grad_(True)
     t3 = t_p.detach().clone().requires_grad_(True)
-    o3 = o_c.detach().clone().requires_grad_(True)
+    o3 = (o_c.detach() * 0.5).requires_grad_(True)
     q3 = q_c.detach().clone().requires_grad_(True)
     b3 = bias.detach().clone().requires_grad_(True)
     bm = (1.0 + torch.tanh(torch.randn(m_tot, k_bins) * 0.5)).detach().requires_grad_(True)
     d_v_scale = 8.0**-0.5
 
-    eta_g = (
+    eta_g_raw = (
         torch.einsum("skd,md->smk", u3, t3) * (rank**-0.5)
         + ((o3 @ q3.t()) * d_v_scale).unsqueeze(-1) * bm.unsqueeze(0)
         + b3.unsqueeze(0)
-    ).clamp(-25.0, 5.0)
+    )
+    assert bool(((eta_g_raw > -25.0) & (eta_g_raw < 5.0)).all().item())
+    eta_g = eta_g_raw.clamp(-25.0, 5.0)
     r_g = expo * torch.exp(eta_g)
     dev_g = torch.where(in_b, r_g - 1.0 - (eta_g + log_e), r_g).sum(dim=-1)
     loss_ref_g = (tw * dev_g.mean(dim=0)).mean() / nd
     loss_ref_g.backward()
 
-    u4 = u.detach().clone().requires_grad_(True)
+    u4 = (u.detach() * 0.5).requires_grad_(True)
     t4 = t_p.detach().clone().requires_grad_(True)
-    o4 = o_c.detach().clone().requires_grad_(True)
+    o4 = (o_c.detach() * 0.5).requires_grad_(True)
     q4 = q_c.detach().clone().requires_grad_(True)
     b4 = bias.detach().clone().requires_grad_(True)
     bm4 = bm.detach().clone().requires_grad_(True)
@@ -643,17 +647,18 @@ def test_open_vocab_reservoir_tail_unbiased() -> None:
     eta_all = head.score_queries_from_u(u_proj, o_ctx, e_all, base_all)[0]  # [25, K]
     pos_dt_map = {int(c): float(t) / 86400.0 for c, t in zip(pos_codes, pos_times_sec, strict=True)}
     exact_tot = 0.0
-    for idx_i, cid in enumerate(tail_ids.tolist()):
-        eta_c = eta_all[idx_i : idx_i + 1]
-        if cid in pos_dt_map:
-            tau = torch.tensor([[pos_dt_map[cid]]])
-            exp_p = (torch.minimum(tau, e1) - e0).clamp(min=0.0)
-            in_b = (tau > e0) & (tau <= e1)
-            le = torch.where(in_b, torch.log(exp_p.clamp(min=1e-7)), torch.zeros_like(exp_p))
-            r_c = exp_p * torch.exp(eta_c)
-            exact_tot += float(torch.where(in_b, r_c - 1.0 - (eta_c + le), r_c).sum())
-        else:
-            exact_tot += float((expo_c * torch.exp(eta_c)).sum())
+    with torch.no_grad():
+        for idx_i, cid in enumerate(tail_ids.tolist()):
+            eta_c = eta_all[idx_i : idx_i + 1]
+            if cid in pos_dt_map:
+                tau = torch.tensor([[pos_dt_map[cid]]])
+                exp_p = (torch.minimum(tau, e1) - e0).clamp(min=0.0)
+                in_b = (tau > e0) & (tau <= e1)
+                le = torch.where(in_b, torch.log(exp_p.clamp(min=1e-7)), torch.zeros_like(exp_p))
+                r_c = exp_p * torch.exp(eta_c)
+                exact_tot += float(torch.where(in_b, r_c - 1.0 - (eta_c + le), r_c).sum().item())
+            else:
+                exact_tot += float((expo_c * torch.exp(eta_c)).sum().item())
 
     # Monte Carlo average of unbiased reservoir-HT estimator over 250 independent draws
     mc_vals: list[float] = []
@@ -673,27 +678,28 @@ def test_open_vocab_reservoir_tail_unbiased() -> None:
         assert float(tinvp[0]) == 15.0 / 4.0
         c_i = torch.from_numpy(tc[0])
         dt_i = torch.from_numpy(tdt[0])
-        e_p = head._compose_query_emb(code_emb[c_i], 0)
-        eta_p = head.score_queries_from_u(
-            u_proj, o_ctx, e_p, head.tail_null_log_haz[c_i].unsqueeze(-1)
-        )[0]
-        tau_p = dt_i.unsqueeze(-1)
-        exp_p = (torch.minimum(tau_p, e1) - e0).clamp(min=0.0)
-        in_b = (tau_p > e0) & (tau_p <= e1)
-        le = torch.where(in_b, torch.log(exp_p.clamp(min=1e-7)), torch.zeros_like(exp_p))
-        exp_eta_p = torch.exp(eta_p)
-        dev_p = torch.where(in_b, exp_p * exp_eta_p - 1.0 - (eta_p + le), exp_p * exp_eta_p).sum(-1)
-        h_cens = (expo_c * exp_eta_p).sum(-1)
-        pos_corr = float(((dev_p - h_cens) * float(tinvp[0])).sum())
+        with torch.no_grad():
+            e_p = head._compose_query_emb(code_emb[c_i], 0)
+            eta_p = head.score_queries_from_u(
+                u_proj, o_ctx, e_p, head.tail_null_log_haz[c_i].unsqueeze(-1)
+            )[0]
+            tau_p = dt_i.unsqueeze(-1)
+            exp_p = (torch.minimum(tau_p, e1) - e0).clamp(min=0.0)
+            in_b = (tau_p > e0) & (tau_p <= e1)
+            le = torch.where(in_b, torch.log(exp_p.clamp(min=1e-7)), torch.zeros_like(exp_p))
+            exp_eta_p = torch.exp(eta_p)
+            dev_p = torch.where(in_b, exp_p * exp_eta_p - 1.0 - (eta_p + le), exp_p * exp_eta_p).sum(-1)
+            h_cens = (expo_c * exp_eta_p).sum(-1)
+            pos_corr = float(((dev_p - h_cens) * float(tinvp[0])).sum().item())
 
-        neg_c = torch.multinomial(head.tail_sample_prob_v, num_samples=64, replacement=True)
-        neg_q = head.tail_sample_prob_v[neg_c]
-        e_n = head._compose_query_emb(code_emb[neg_c], 0)
-        eta_n = head.score_queries_from_u(
-            u_proj, o_ctx, e_n, head.tail_null_log_haz[neg_c].unsqueeze(-1)
-        )[0]
-        r_n = (expo_c * torch.exp(eta_n)).sum(-1)
-        neg_est = float((r_n / (64.0 * neg_q)).sum())
+            neg_c = torch.multinomial(head.tail_sample_prob_v, num_samples=64, replacement=True)
+            neg_q = head.tail_sample_prob_v[neg_c]
+            e_n = head._compose_query_emb(code_emb[neg_c], 0)
+            eta_n = head.score_queries_from_u(
+                u_proj, o_ctx, e_n, head.tail_null_log_haz[neg_c].unsqueeze(-1)
+            )[0]
+            r_n = (expo_c * torch.exp(eta_n)).sum(-1)
+            neg_est = float((r_n / (64.0 * neg_q)).sum().item())
         mc_vals.append(pos_corr + neg_est)
 
     mc_mean = float(np.mean(mc_vals))
