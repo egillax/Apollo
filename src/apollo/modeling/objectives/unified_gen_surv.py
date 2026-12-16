@@ -751,6 +751,9 @@ class UnifiedPESurvivalHead(nn.Module):
         )
 
 
+_UNSET: Any = object()
+
+
 class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
     """Exact chunked core survival loss with analytical backward (saves ~2.2 GB VRAM).
 
@@ -777,14 +780,19 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
         chunk_s: int,
         bin_mod: torch.Tensor | None = None,  # [M, K] fp32 or None
         ctx_scale: float | None = None,
-        log_haz_max: float = 5.0,
+        log_haz_max: Any = _UNSET,  # noqa: ANN401
     ) -> torch.Tensor:
         s_n, k_bins, rank = u_proj.shape
         m_tot = t_proj.shape[0]
         c_dim = o_ctx_n.shape[1]
         scale_r = rank**-0.5
         scale_c = float(c_dim**-0.5 if ctx_scale is None else ctx_scale)
-        haz_hi = float(log_haz_max)
+        if log_haz_max is _UNSET:
+            haz_hi = 5.0
+            n_ret = 14
+        else:
+            haz_hi = float(log_haz_max)
+            n_ret = 15
         e0 = edges[:-1].view(1, 1, k_bins)
         e1 = edges[1:].view(1, 1, k_bins)
         tw_over_md = target_weights / (float(m_tot) * float(s_n) * null_denom.clamp(min=1e-6))
@@ -830,6 +838,7 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
         )
         ctx.log_haz_min = float(log_haz_min)
         ctx.log_haz_max = haz_hi
+        ctx.n_ret = n_ret
         ctx.chunk_s = int(chunk_s)
         ctx.scale_c = scale_c
         return total
@@ -921,7 +930,24 @@ class _ChunkedQuerySurvCoreFn(torch.autograd.Function):
             d_o[i0:i1] = (d_head @ q_ctx) * scale_c
             d_q.add_((d_head.t() @ o_c) * scale_c)
 
-        return (d_u, d_t, d_o, d_q, d_b, None, None, None, None, None, None, None, d_bm, None, None)
+        grads = (
+            d_u,
+            d_t,
+            d_o,
+            d_q,
+            d_b,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            d_bm,
+            None,
+            None,
+        )
+        return grads[: int(ctx.n_ret)]
 
 
 class ApolloQuerySurvHead(nn.Module):

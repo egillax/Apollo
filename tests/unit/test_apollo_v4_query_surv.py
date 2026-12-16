@@ -460,7 +460,7 @@ def test_query_surv_gated_interaction_breaks_lab_tail_additive_collapse(tmp_path
     e0 = head._compose_query_emb(code_emb[4:6], torch.tensor([1, 5], dtype=torch.long))
     assert torch.allclose(e0, head.concept_norm(code_emb[4:6]), atol=1e-6)
     _, w_q0, bm0, _ = head._project_queries(e0)
-    assert float(w_q0.abs().max()) < 0.25
+    assert float(w_q0.detach().abs().max()) < 0.25
     assert bm0 is not None and torch.allclose(bm0, torch.ones_like(bm0), atol=1e-6)
 
     # Verify O(1) Jacobian parity between tail_scale and tail_emb + nonzero step-0 gate/bin grads
@@ -723,24 +723,22 @@ def test_vectorized_delta_z_and_pruned_csr_parity() -> None:
 
         dz_vec, hp_vec = compute_causal_within_code_delta(codes, times, num_z, has_num)
 
-        # Reference Python loop
+        # Reference strictly-causal (t_j < t_i) Python loop
         dz_ref = np.zeros(n, dtype=np.float32)
         hp_ref = np.zeros(n, dtype=np.float32)
-        num_idx = np.flatnonzero(has_num > 0.5)
+        num_idx = np.flatnonzero((has_num > 0.5) & (codes >= 3))
         if num_idx.size > 1:
             last_z: dict[int, float] = {}
             pending: dict[int, tuple[float, int]] = {}
             cur_t = int(times[num_idx[0]])
             for idx in num_idx.tolist():
                 ti = int(times[idx])
-                if ti > cur_t and pending:
+                if ti > cur_t:
                     for pc, (zs, cnt) in pending.items():
                         last_z[pc] = zs / cnt
                     pending.clear()
                     cur_t = ti
                 ci = int(codes[idx])
-                if ci < 3:
-                    continue
                 zi = float(num_z[idx])
                 if ci in last_z:
                     dz_ref[idx] = _math.asinh(zi - last_z[ci]) / 3.7
